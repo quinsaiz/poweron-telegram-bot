@@ -16,6 +16,7 @@ from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
+    TelegramNotFound,
     TelegramRetryAfter,
 )
 from aiogram.methods import SendMessage
@@ -971,6 +972,31 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.scheduler.discover_events(), 0)
         self.assertEqual(len(await self.deliveries()), 1)
 
+    async def test_revision_replaces_delivery_batch_for_all_current_subscribers(self) -> None:
+        await self.add_users((10, "3.2"), (20, "3.2"))
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "0"}})
+        )
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 2)
+        async with self.session() as session, session.begin():
+            session.add(User(chat_id=30))
+
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+
+        deliveries = await self.deliveries()
+        self.assertEqual(len(deliveries), 3)
+        self.assertEqual({delivery.chat_id for delivery in deliveries}, {10, 20, 30})
+        self.assertEqual(
+            {delivery.status for delivery in deliveries},
+            {DeliveryStatus.PENDING.value},
+        )
+        self.assertEqual({delivery.attempt_count for delivery in deliveries}, {0})
+        self.assertTrue(all("🔴 Немає світла" in delivery.message for delivery in deliveries))
+
     async def test_identical_event_with_reordered_times_is_not_a_revision(self) -> None:
         await self.add_users((10, "3.2"))
         self.fetch_schedule_mock.return_value = self.response(
@@ -1018,6 +1044,20 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await self.scheduler.discover_events(), 0)
 
         upsert.assert_not_awaited()
+        self.assertEqual(await self.events(), [])
+        self.assertEqual(await self.deliveries(), [])
+        self.assertEqual(await self.caches(), [])
+
+    async def test_event_and_delivery_rows_roll_back_together_on_flush_failure(self) -> None:
+        await self.add_users((10, "3.2"))
+        self.fetch_schedule_mock.return_value = self.response(self.event(1))
+
+        async def fail_flush(_session: AsyncSession) -> None:
+            raise OperationalError("INSERT", {}, Exception("simulated"))
+
+        with patch.object(AsyncSession, "flush", fail_flush):
+            self.assertEqual(await self.scheduler.discover_events(), 0)
+
         self.assertEqual(await self.events(), [])
         self.assertEqual(await self.deliveries(), [])
         self.assertEqual(await self.caches(), [])
@@ -1109,6 +1149,44 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deliveries(), [])
         self.assertEqual(json.loads((await self.caches())[0].times_json), {"00:00": "10"})
 
+    async def test_incompatible_existing_event_preserves_existing_state(self) -> None:
+        await self.add_users((10, "3.2"))
+        await self.seed_delivery(
+            event_id=1,
+            add_user=False,
+            status=DeliveryStatus.SENT.value,
+        )
+        async with self.session() as session, session.begin():
+            event = await session.get(ProcessedScheduleEvent, "1")
+            assert event is not None
+            event.date_graph = "2026-09-21T00:00:00+03:00"
+            event.snapshot_hash = "existing-hash"
+            delivery = (
+                await session.execute(
+                    select(NotificationDelivery).where(NotificationDelivery.event_id == "1")
+                )
+            ).scalar_one()
+            delivery.message = "existing-message"
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+
+        self.assertEqual(await self.scheduler.discover_events(), 0)
+
+        async with self.session() as session:
+            event = await session.get(ProcessedScheduleEvent, "1")
+            assert event is not None
+            delivery = (
+                await session.execute(
+                    select(NotificationDelivery).where(NotificationDelivery.event_id == "1")
+                )
+            ).scalar_one()
+        self.assertEqual(event.date_graph, "2026-09-21T00:00:00+03:00")
+        self.assertEqual(event.snapshot_hash, "existing-hash")
+        self.assertEqual(delivery.message, "existing-message")
+        self.assertEqual(delivery.status, DeliveryStatus.SENT.value)
+        self.assertEqual(await self.caches(), [])
+
     async def test_authoritative_cache_write_failure_does_not_lose_durable_outbox(self) -> None:
         await self.add_users((10, "3.2"), (20, "4.1"))
         self.fetch_schedule_mock.return_value = self.response(
@@ -1141,6 +1219,35 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.scheduler.discover_events(), 0)
         self.assertEqual(len(await self.events()), 1)
         self.assertEqual(await self.deliveries(), [])
+
+    async def test_subscriber_added_after_event_without_deliveries_is_backfilled(self) -> None:
+        self.fetch_schedule_mock.return_value = self.response(self.event(1))
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+        self.assertEqual(await self.deliveries(), [])
+
+        await self.add_users((10, "3.2"))
+
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+        deliveries = await self.deliveries()
+        self.assertEqual([delivery.chat_id for delivery in deliveries], [10])
+        self.assertEqual(len(await self.events()), 1)
+
+    async def test_existing_delivery_rows_prevent_later_subscriber_backfill(self) -> None:
+        await self.add_users((10, "3.2"))
+        self.fetch_schedule_mock.return_value = self.response(self.event(1))
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+        async with self.session() as session, session.begin():
+            session.add(User(chat_id=20))
+
+        self.assertEqual(await self.scheduler.discover_events(), 0)
+
+        deliveries = await self.deliveries()
+        self.assertEqual([delivery.chat_id for delivery in deliveries], [10])
+        async with self.session() as session:
+            user = (
+                await session.execute(select(User).where(User.chat_id == 20))
+            ).scalar_one_or_none()
+        self.assertIsNotNone(user)
 
     async def test_success_is_recorded_only_after_send_returns(self) -> None:
         await self.seed_delivery()
@@ -1327,6 +1434,47 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delivery.attempt_count, 2)
         self.assertIsNone(delivery.last_error)
 
+    async def test_transient_failures_use_exponential_backoff_until_exhausted(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = self.telegram_network_error("still unavailable")
+
+        for attempt, delay in enumerate((60, 120, 240, 480), start=1):
+            with self.subTest(attempt=attempt):
+                self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+                delivery = (await self.deliveries())[0]
+                self.assertEqual(delivery.status, DeliveryStatus.PENDING.value)
+                self.assertEqual(delivery.attempt_count, attempt)
+                self.assertEqual(
+                    self.aware(delivery.next_attempt_at),
+                    self.now + timedelta(seconds=delay),
+                )
+                self.now += timedelta(seconds=delay)
+
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.EXHAUSTED.value)
+        self.assertEqual(delivery.attempt_count, 5)
+        self.assertIsNone(delivery.next_attempt_at)
+
+    async def test_four_transient_failures_then_success(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = [
+            *(self.telegram_network_error("temporary") for _ in range(4)),
+            object(),
+        ]
+
+        for delay in (60, 120, 240, 480):
+            self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+            self.now += timedelta(seconds=delay)
+
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 1)
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.SENT.value)
+        self.assertEqual(delivery.attempt_count, 5)
+        self.assertEqual(self.aware(delivery.sent_at), self.now)
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertIsNone(delivery.last_error)
+
     async def test_fifth_transient_attempt_becomes_exhausted(self) -> None:
         await self.seed_delivery(attempt_count=4)
         self.send_message_mock.side_effect = self.telegram_network_error("still unavailable")
@@ -1402,6 +1550,23 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.send_message_mock.side_effect = TelegramForbiddenError(
             method=SendMessage(chat_id=10, text="test"),
             message="bot was blocked",
+        )
+
+        await self.scheduler.process_due_deliveries()
+
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.TERMINAL.value)
+        self.assertIsNone(delivery.next_attempt_at)
+        async with self.session() as session:
+            self.assertIsNone(
+                (await session.execute(select(User).where(User.chat_id == 10))).scalar_one_or_none()
+            )
+
+    async def test_telegram_not_found_is_terminal_and_removes_user(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = TelegramNotFound(
+            method=SendMessage(chat_id=10, text="test"),
+            message="user not found",
         )
 
         await self.scheduler.process_due_deliveries()

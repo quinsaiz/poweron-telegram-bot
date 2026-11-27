@@ -309,6 +309,29 @@ class ScheduleCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("🟢 Є світло", text)
         self.assertEqual(self.requests, [])
 
+    async def test_invalid_cached_json_is_treated_as_a_miss_and_refreshed(self) -> None:
+        await self.add_user()
+        async with self.session() as session:
+            session.add(
+                ScheduleCache(
+                    date_graph=self.date_str,
+                    group=self.group,
+                    times_json="{not-json",
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+        self.mock_api(times={"00:00": "1"})
+
+        text, ok = await self.service.get_formatted_schedule(self.chat_id, self.date)
+
+        self.assertTrue(ok)
+        self.assertIn("🔴 Немає світла", text)
+        self.assertEqual(len(self.requests), 1)
+        async with self.session() as session:
+            cache = (await session.execute(select(ScheduleCache))).scalar_one()
+        self.assertEqual(json.loads(cache.times_json), {"00:00": "1"})
+
     async def test_unavailable_group_does_not_request_schedule(self) -> None:
         self.ensure_group.return_value = None
         self.mock_api(error=True)
