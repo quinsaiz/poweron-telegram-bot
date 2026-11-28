@@ -232,11 +232,6 @@ class PowerService:
         date_graph: str,
         group_times: dict[str, dict[str, str]],
     ) -> str:
-        """Fingerprint the schedule content, independent of upstream event metadata.
-
-        poweron can revise an existing event in place while keeping its id. Hashing
-        the actual times lets the scheduler notice such revisions and notify users.
-        """
         canonical = json.dumps(
             {"date_graph": date_graph, "groups": group_times},
             ensure_ascii=False,

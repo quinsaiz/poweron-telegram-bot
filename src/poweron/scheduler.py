@@ -1,25 +1,11 @@
-"""Durable schedule discovery and at-least-once Telegram delivery.
-
-The per-process locks prevent overlapping loops from deliberately selecting the same
-delivery. ``attempt_count`` counts every completed Telegram call, whether it succeeds or
-returns a recoverable/terminal error; a fifth recoverable result becomes ``exhausted``.
-Exactly-once delivery is impossible: Telegram may accept a message immediately before the
-process exits and before SQLite records success. That narrow crash window can produce a
-duplicate after restart. Within one schedule snapshot, completed deliveries are unique by
-``(event_id, chat_id)`` and are never selected again. An upstream schedule revision reuses
-the event id but replaces its delivery rows, so every revision is delivered at least once
-to the current subscribers.
-"""
-
 from __future__ import annotations
 
 import asyncio
 import json
-import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING, assert_never, cast
 
 import httpx
 from aiogram import Bot  # noqa: TC002  # runtime scheduler annotation reflection
@@ -32,25 +18,35 @@ from aiogram.exceptions import (
 )
 from pydantic import ValidationError
 from sqlalchemy import delete, or_, select, update
-from sqlalchemy.orm.exc import StaleDataError
 
 from src.config import settings
 from src.database.engine import async_session
 from src.database.errors import TRANSIENT_DATABASE_EXCEPTIONS
-from src.database.models import NotificationDelivery, ProcessedScheduleEvent, ScheduleCache, User
-from src.database.source_state import source_authority_transaction, source_state_write_transaction
+from src.database.models import NotificationDelivery, ScheduleCache, User
+from src.database.source_state import source_state_write_transaction
 from src.domain_time import utc_now
 from src.logger import setup_logger
 from src.poweron.groups import SourceIdentityError
+from src.poweron.ingestion import (
+    EXPECTED_PERSISTENCE_EXCEPTIONS,
+    DeliveryStatus,
+    EventPersistenceResult,
+    PreparedEvent,
+    ScheduleIngestionService,
+    sanitize_error,
+)
 from src.poweron.service import PowerService, ScheduleFetchResult
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from datetime import date
+    from typing import Any
 
-    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy import CursorResult, Result
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from sqlalchemy.sql.elements import ColumnElement
 
+    from src.database.models import ProcessedScheduleEvent
     from src.poweron.schemas import ScheduleMember
     from src.poweron.service import UsableScheduleEvent
 
@@ -61,29 +57,6 @@ STARTUP_RETRY_INTERVAL_SECONDS = 60
 MAX_TRANSIENT_ATTEMPTS = 5
 BASE_BACKOFF_SECONDS = 60
 MAX_BACKOFF_SECONDS = 3600
-MAX_ERROR_LENGTH = 500
-BOT_TOKEN_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9_-])(?:bot)?[0-9]+:[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])"
-)
-EXPECTED_PERSISTENCE_EXCEPTIONS: tuple[type[SQLAlchemyError], ...] = (
-    *TRANSIENT_DATABASE_EXCEPTIONS,
-    StaleDataError,
-)
-
-
-class DeliveryStatus(StrEnum):
-    PENDING = "pending"
-    SENT = "sent"
-    EXHAUSTED = "exhausted"
-    TERMINAL = "terminal"
-
-
-class EventPersistenceResult(StrEnum):
-    CREATED = "created"
-    EXISTING_COMPATIBLE = "existing_compatible"
-    EXISTING_INCOMPATIBLE = "existing_incompatible"
-    FAILED = "failed"
-    STALE_AUTHORITY = "stale_authority"
 
 
 class StartupGroupRefreshState(StrEnum):
@@ -95,15 +68,11 @@ class StartupGroupRefreshState(StrEnum):
 @dataclass(frozen=True)
 class DeliveryAttempt:
     id: int
+    event_id: str
     chat_id: int
     message: str
     attempt_count: int
-
-
-@dataclass(frozen=True)
-class PreparedEvent:
-    usable: UsableScheduleEvent
-    messages: dict[str, str]
+    created_at: datetime
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -111,17 +80,26 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _sanitize_error(error: BaseException) -> str:
-    if isinstance(error, TelegramRetryAfter):
-        return f"TelegramRetryAfter: retry after {error.retry_after}s"
-
-    description = " ".join(str(error).split())
-    description = BOT_TOKEN_PATTERN.sub("[redacted-bot-token]", description)
-    result = f"{type(error).__name__}: {description}" if description else type(error).__name__
-    return result[:MAX_ERROR_LENGTH]
+    return sanitize_error(error)
 
 
 def _retry_delay(attempt_count: int) -> int:
     return int(min(BASE_BACKOFF_SECONDS * 2 ** max(0, attempt_count - 1), MAX_BACKOFF_SECONDS))
+
+
+def _delivery_identity_conditions(attempt: DeliveryAttempt) -> tuple[ColumnElement[bool], ...]:
+    return (
+        NotificationDelivery.id == attempt.id,
+        NotificationDelivery.event_id == attempt.event_id,
+        NotificationDelivery.chat_id == attempt.chat_id,
+        NotificationDelivery.status == DeliveryStatus.PENDING.value,
+        NotificationDelivery.created_at == attempt.created_at,
+        NotificationDelivery.message == attempt.message,
+    )
+
+
+def _affected_rows(result: Result[Any]) -> int:
+    return cast("CursorResult[Any]", result).rowcount
 
 
 class ScheduleScheduler:
@@ -135,14 +113,22 @@ class ScheduleScheduler:
         poll_interval: float = POLL_INTERVAL_SECONDS,
         retry_interval: float = STARTUP_RETRY_INTERVAL_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        ingestion: ScheduleIngestionService | None = None,
     ) -> None:
         self.bot = bot
-        self.service = service or PowerService()
-        self.session_factory = session_factory or async_session
+        self.service = service or (ingestion.service if ingestion is not None else PowerService())
+        self.session_factory = session_factory or (
+            ingestion.session_factory if ingestion is not None else async_session
+        )
         self.clock = clock
         self.poll_interval = poll_interval
         self.retry_interval = retry_interval
         self.sleep = sleep
+        self.ingestion = ingestion or ScheduleIngestionService(
+            service=self.service,
+            session_factory=self.session_factory,
+            clock=lambda: self.clock(),
+        )
         self._discovery_lock = asyncio.Lock()
         self._delivery_lock = asyncio.Lock()
         self._last_known_group: str | None = None
@@ -154,8 +140,7 @@ class ScheduleScheduler:
         return value.astimezone(UTC)
 
     async def _load_users(self) -> list[User]:
-        async with self.session_factory() as session:
-            return list((await session.execute(select(User))).scalars().all())
+        return await self.ingestion.load_users()
 
     async def _clear_stale_group_data(self, old_group: str, city_id: int) -> None:
         try:
@@ -229,7 +214,10 @@ class ScheduleScheduler:
                 await self._clear_stale_group_data(old_group, city_id)
                 await self._notify_group_change(old_group, group)
             try:
-                fetch = await self.service.fetch_schedule(group)
+                result = await self.ingestion.fetch_and_ingest(
+                    group=group,
+                    city_id=city_id,
+                )
             except asyncio.CancelledError:
                 raise
             except (httpx.HTTPError, json.JSONDecodeError, ValidationError) as error:
@@ -238,7 +226,7 @@ class ScheduleScheduler:
                     type(error).__name__,
                 )
                 return 0
-            return await self._persist_usable_events(fetch, city_id, group)
+            return len(result.persisted_event_ids)
 
     def _prepare_event(
         self,
@@ -247,97 +235,20 @@ class ScheduleScheduler:
         relevant_dates: frozenset[date],
         discovered_at: datetime,
     ) -> PreparedEvent | None:
-        usable = self.service.usable_event(event, {group}, relevant_dates)
-        if usable is None:
-            event_date = self.service.parse_event_date(event.date_graph)
-            if event_date is not None and event_date not in relevant_dates:
-                logger.debug(
-                    "Skipping schedule event id=%s: date %s is outside relevant dates",
-                    event.id,
-                    event_date,
-                )
-            else:
-                logger.warning(
-                    "Ignoring unusable schedule event id=%s date_graph=%s group_present=%s",
-                    event.id,
-                    event.date_graph,
-                    isinstance(event.data_json, dict) and group in event.data_json,
-                )
-            return None
-
-        messages: dict[str, str] = {}
-        for event_group, times in usable.group_times.items():
-            try:
-                messages[event_group] = self.service.render_notification(
-                    times,
-                    event_group,
-                    usable.event_date,
-                    discovered_at,
-                    now=discovered_at,
-                )
-            except (KeyError, TypeError, ValueError) as error:
-                logger.warning(
-                    "Could not render schedule event id=%s group=%s: %s",
-                    event.id,
-                    event_group,
-                    _sanitize_error(error),
-                )
-
-        if group not in messages:
-            logger.warning("Ignoring unrenderable schedule event id=%s", event.id)
-            return None
-        return PreparedEvent(usable, messages)
+        return self.ingestion.prepare_event(event, group, relevant_dates, discovered_at)
 
     @staticmethod
     def _snapshot_key(prepared: PreparedEvent) -> tuple[object, ...]:
-        usable = prepared.usable
-        return (
-            usable.date_graph,
-            usable.event_date.isoformat(),
-            tuple(
-                sorted(
-                    (group, tuple(sorted(times.items())))
-                    for group, times in usable.group_times.items()
-                )
-            ),
-        )
+        return ScheduleIngestionService.snapshot_key(prepared)
 
-    def _reconcile_events(
+    async def _reconcile_events(
         self,
         fetch: ScheduleFetchResult,
         group: str,
         discovered_at: datetime,
     ) -> list[PreparedEvent]:
-        if fetch.response is None:
-            return []
-
-        representations: dict[str, list[PreparedEvent]] = {}
-        event_ids: list[str] = []
-        for event in fetch.response.events:
-            if event.id is None:
-                logger.warning("Ignoring schedule event without a valid id")
-                continue
-            prepared = self._prepare_event(event, group, fetch.relevant_dates, discovered_at)
-            if prepared is None:
-                continue
-            event_id = prepared.usable.event_id
-            if event_id not in representations:
-                event_ids.append(event_id)
-                representations[event_id] = []
-            representations[event_id].append(prepared)
-
-        accepted: list[PreparedEvent] = []
-        for event_id in event_ids:
-            duplicates = representations[event_id]
-            first = duplicates[0]
-            if any(
-                self._snapshot_key(candidate) != self._snapshot_key(first)
-                for candidate in duplicates[1:]
-            ):
-                logger.warning("Ignoring conflicting schedule members for event id=%s", event_id)
-                continue
-            accepted.append(first)
-        return accepted
+        result = await self.ingestion.reconcile_events(fetch, group, discovered_at)
+        return list(result.accepted)
 
     async def _persist_existing_event(
         self,
@@ -347,49 +258,13 @@ class ScheduleScheduler:
         recipient_group: str,
         deliveries: list[NotificationDelivery],
     ) -> EventPersistenceResult:
-        if existing.date_graph != usable.date_graph:
-            logger.warning(
-                "Existing schedule event id=%s has incompatible dateGraph; cache unchanged",
-                usable.event_id,
-            )
-            return EventPersistenceResult.EXISTING_INCOMPATIBLE
-
-        # poweron may rewrite the schedule behind the same event id.
-        # A changed fingerprint is a new revision that users must see.
-        # Legacy rows have no fingerprint and are treated as changed once,
-        # so a revision made during the upgrade is not swallowed.
-        snapshot_changed = existing.snapshot_hash != usable.snapshot_hash
-        if not snapshot_changed:
-            matching_delivery = await session.execute(
-                select(NotificationDelivery.id)
-                .where(
-                    NotificationDelivery.event_id == usable.event_id,
-                    NotificationDelivery.recipient_group == recipient_group,
-                )
-                .limit(1)
-            )
-            if matching_delivery.scalar_one_or_none() is not None:
-                return EventPersistenceResult.EXISTING_COMPATIBLE
-
-        if snapshot_changed:
-            existing.snapshot_hash = usable.snapshot_hash
-            logger.info(
-                "Schedule event id=%s was revised; queueing new deliveries",
-                usable.event_id,
-            )
-
-        if deliveries:
-            await session.execute(
-                delete(NotificationDelivery).where(NotificationDelivery.event_id == usable.event_id)
-            )
-            session.add_all(deliveries)
-            return EventPersistenceResult.CREATED
-
-        if snapshot_changed:
-            await session.execute(
-                delete(NotificationDelivery).where(NotificationDelivery.event_id == usable.event_id)
-            )
-        return EventPersistenceResult.EXISTING_COMPATIBLE
+        return await self.ingestion.persist_existing_event(
+            session,
+            existing,
+            usable,
+            recipient_group,
+            deliveries,
+        )
 
     async def _persist_event(
         self,
@@ -399,62 +274,13 @@ class ScheduleScheduler:
         city_id: int,
         group: str,
     ) -> EventPersistenceResult:
-        usable = prepared.usable
-        recipient_group, message = next(iter(prepared.messages.items()))
-        deliveries = [
-            NotificationDelivery(
-                event_id=usable.event_id,
-                chat_id=user.chat_id,
-                recipient_group=recipient_group,
-                event_date=usable.event_date.isoformat(),
-                message=message,
-                status=DeliveryStatus.PENDING.value,
-                attempt_count=0,
-                next_attempt_at=None,
-                created_at=discovered_at,
-                updated_at=discovered_at,
-                sent_at=None,
-                last_error=None,
-            )
-            for user in users
-        ]
-
-        try:
-            async with source_authority_transaction(
-                self.session_factory,
-                city_id=city_id,
-                group=group,
-            ) as session:
-                if session is None:
-                    logger.info(
-                        "Skipping stale schedule event id=%s for group=%s",
-                        usable.event_id,
-                        group,
-                    )
-                    return EventPersistenceResult.STALE_AUTHORITY
-                existing = await session.get(ProcessedScheduleEvent, usable.event_id)
-                if existing is not None:
-                    return await self._persist_existing_event(
-                        session,
-                        existing,
-                        usable,
-                        recipient_group,
-                        deliveries,
-                    )
-                session.add(
-                    ProcessedScheduleEvent(
-                        event_id=usable.event_id,
-                        date_graph=usable.date_graph,
-                        snapshot_hash=usable.snapshot_hash,
-                        created_at=discovered_at,
-                    )
-                )
-                await session.flush()
-                session.add_all(deliveries)
-            return EventPersistenceResult.CREATED
-        except EXPECTED_PERSISTENCE_EXCEPTIONS:
-            logger.exception("Could not persist schedule event id=%s", usable.event_id)
-            return EventPersistenceResult.FAILED
+        return await self.ingestion.persist_event(
+            prepared,
+            users,
+            discovered_at,
+            city_id,
+            group,
+        )
 
     async def _refresh_cache(
         self,
@@ -462,46 +288,16 @@ class ScheduleScheduler:
         discovered_at: datetime,
         city_id: int,
         expected_group: str,
+        *,
+        blocked_date_groups: frozenset[tuple[date, str]] = frozenset(),
     ) -> None:
-        candidates: dict[tuple[str, str], list[dict[str, str]]] = {}
-        for prepared in accepted:
-            date_graph = prepared.usable.event_date.isoformat()
-            for group, times in prepared.usable.group_times.items():
-                candidates.setdefault((date_graph, group), []).append(times)
-
-        for (date_graph, group), schedules in candidates.items():
-            first = schedules[0]
-            if any(schedule != first for schedule in schedules[1:]):
-                logger.warning(
-                    "Conflicting accepted schedules for %s, group %s; cache unchanged",
-                    date_graph,
-                    group,
-                )
-                continue
-            try:
-                async with source_authority_transaction(
-                    self.session_factory,
-                    city_id=city_id,
-                    group=expected_group,
-                ) as session:
-                    if session is None:
-                        logger.info(
-                            "Skipping stale schedule cache for %s, group=%s",
-                            date_graph,
-                            group,
-                        )
-                        return
-                    await self.service.upsert_schedule_cache(
-                        session, date_graph, group, first, discovered_at
-                    )
-            except EXPECTED_PERSISTENCE_EXCEPTIONS:
-                # Events and deliveries were committed first; one cache-key failure
-                # cannot roll them back or prevent independent keys from refreshing.
-                logger.exception(
-                    "Could not refresh schedule cache for %s, group %s",
-                    date_graph,
-                    group,
-                )
+        await self.ingestion.refresh_cache(
+            accepted,
+            discovered_at,
+            city_id,
+            expected_group,
+            blocked_date_groups=blocked_date_groups,
+        )
 
     async def _persist_usable_events(
         self,
@@ -509,35 +305,8 @@ class ScheduleScheduler:
         city_id: int,
         group: str,
     ) -> int:
-        if fetch.response is None or not fetch.response.events:
-            logger.debug("The schedule is empty or unavailable.")
-            return 0
-
-        users = await self._load_users()
-        discovered_at = self._clock_now()
-        accepted = self._reconcile_events(fetch, group, discovered_at)
-        persisted = 0
-        cacheable: list[PreparedEvent] = []
-        for prepared in accepted:
-            result = await self._persist_event(
-                prepared,
-                users,
-                discovered_at,
-                city_id,
-                group,
-            )
-            match result:
-                case EventPersistenceResult.CREATED:
-                    persisted += 1
-                    cacheable.append(prepared)
-                case EventPersistenceResult.EXISTING_COMPATIBLE:
-                    cacheable.append(prepared)
-                case EventPersistenceResult.EXISTING_INCOMPATIBLE | EventPersistenceResult.FAILED:
-                    pass
-                case EventPersistenceResult.STALE_AUTHORITY:
-                    return persisted
-        await self._refresh_cache(cacheable, discovered_at, city_id, group)
-        return persisted
+        result = await self.ingestion.ingest(fetch, group=group, city_id=city_id)
+        return len(result.persisted_event_ids)
 
     async def _due_delivery_ids(self, now: datetime) -> list[int]:
         now = _as_utc(now)
@@ -569,20 +338,19 @@ class ScheduleScheduler:
                 return None
             return DeliveryAttempt(
                 id=delivery.id,
+                event_id=delivery.event_id,
                 chat_id=delivery.chat_id,
                 message=delivery.message,
                 attempt_count=delivery.attempt_count,
+                created_at=delivery.created_at,
             )
 
     async def _record_success(self, attempt: DeliveryAttempt, completed_at: datetime) -> None:
         completed_at = _as_utc(completed_at)
         async with self.session_factory() as session, session.begin():
-            await session.execute(
+            result = await session.execute(
                 update(NotificationDelivery)
-                .where(
-                    NotificationDelivery.id == attempt.id,
-                    NotificationDelivery.status == DeliveryStatus.PENDING.value,
-                )
+                .where(*_delivery_identity_conditions(attempt))
                 .values(
                     status=DeliveryStatus.SENT.value,
                     attempt_count=attempt.attempt_count + 1,
@@ -592,6 +360,13 @@ class ScheduleScheduler:
                     next_attempt_at=None,
                 )
             )
+            if _affected_rows(result) != 1:
+                logger.warning(
+                    "Ignoring success for replaced or removed delivery id=%s event_id=%s chat_id=%s",
+                    attempt.id,
+                    attempt.event_id,
+                    attempt.chat_id,
+                )
 
     async def _record_transient_failure(
         self,
@@ -610,12 +385,9 @@ class ScheduleScheduler:
             else float(_retry_delay(new_attempt_count))
         )
         async with self.session_factory() as session, session.begin():
-            await session.execute(
+            result = await session.execute(
                 update(NotificationDelivery)
-                .where(
-                    NotificationDelivery.id == attempt.id,
-                    NotificationDelivery.status == DeliveryStatus.PENDING.value,
-                )
+                .where(*_delivery_identity_conditions(attempt))
                 .values(
                     status=(
                         DeliveryStatus.EXHAUSTED.value
@@ -630,6 +402,14 @@ class ScheduleScheduler:
                     last_error=_sanitize_error(error),
                 )
             )
+            if _affected_rows(result) != 1:
+                logger.warning(
+                    "Ignoring transient failure for replaced or removed delivery "
+                    "id=%s event_id=%s chat_id=%s",
+                    attempt.id,
+                    attempt.event_id,
+                    attempt.chat_id,
+                )
 
     async def _record_terminal_failure(
         self,
@@ -639,12 +419,9 @@ class ScheduleScheduler:
     ) -> None:
         completed_at = _as_utc(completed_at)
         async with self.session_factory() as session, session.begin():
-            await session.execute(
+            result = await session.execute(
                 update(NotificationDelivery)
-                .where(
-                    NotificationDelivery.id == attempt.id,
-                    NotificationDelivery.status == DeliveryStatus.PENDING.value,
-                )
+                .where(*_delivery_identity_conditions(attempt))
                 .values(
                     status=DeliveryStatus.TERMINAL.value,
                     attempt_count=attempt.attempt_count + 1,
@@ -653,6 +430,17 @@ class ScheduleScheduler:
                     next_attempt_at=None,
                 )
             )
+            if _affected_rows(result) != 1:
+                logger.warning(
+                    "Ignoring terminal failure for replaced or removed delivery "
+                    "id=%s event_id=%s chat_id=%s",
+                    attempt.id,
+                    attempt.event_id,
+                    attempt.chat_id,
+                )
+            # Terminal Telegram errors still remove the subscriber.  The delivery
+            # update above is identity-guarded, so a replacement row keeps its own
+            # status even when this stale attempt reports the chat as unreachable.
             await session.execute(delete(User).where(User.chat_id == attempt.chat_id))
 
     async def _deliver_one(self, delivery_id: int) -> bool:

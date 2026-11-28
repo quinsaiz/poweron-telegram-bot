@@ -29,7 +29,7 @@ from poweron_live_fixtures import (
     live_half_hour_times,
 )
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import (
     ArgumentError,
     IntegrityError,
@@ -141,9 +141,13 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             clock=lambda: self.now,
         )
 
-    def response(self, *events: dict[str, object]) -> ScheduleFetchResult:
+    def response(
+        self,
+        *events: dict[str, object],
+        dates: frozenset[date] | None = None,
+    ) -> ScheduleFetchResult:
         schedule = ScheduleResponse.model_validate({"hydra:member": list(events)})
-        return ScheduleFetchResult(schedule, frozenset((self.event_date,)))
+        return ScheduleFetchResult(schedule, dates or frozenset((self.event_date,)))
 
     @staticmethod
     def telegram_network_error(message: str = "network unavailable") -> TelegramNetworkError:
@@ -685,13 +689,28 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_every_distinct_usable_event_is_processed(self) -> None:
         await self.add_users((10, "3.2"))
+        event_dates = tuple(self.event_date + timedelta(days=offset) for offset in range(3))
         self.fetch_schedule_mock.return_value = self.response(
-            self.event(10), self.event(4), self.event(77)
+            *(
+                self.event(
+                    event_id,
+                    {"3.2": {"00:00": status}},
+                    date_graph=f"{event_date.isoformat()}T00:00:00+03:00",
+                )
+                for event_id, event_date, status in zip(
+                    (10, 4, 77), event_dates, ("0", "1", "10"), strict=True
+                )
+            ),
+            dates=frozenset(event_dates),
         )
 
         self.assertEqual(await self.scheduler.discover_events(), 3)
         self.assertEqual({event.event_id for event in await self.events()}, {"10", "4", "77"})
         self.assertEqual(len(await self.deliveries()), 3)
+        self.assertEqual(
+            {cache.date_graph for cache in await self.caches()},
+            {event_date.isoformat() for event_date in event_dates},
+        )
 
     async def test_incomplete_member_does_not_hide_usable_sibling(self) -> None:
         await self.add_users((10, "3.2"))
@@ -702,21 +721,37 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.scheduler.discover_events(), 1)
         self.assertEqual([event.event_id for event in await self.events()], ["8"])
 
-    async def test_event_order_and_nonconsecutive_ids_do_not_change_processing(self) -> None:
+    async def test_identical_contents_use_deterministic_canonical_id_regardless_of_order(
+        self,
+    ) -> None:
         await self.add_users((10, "3.2"))
-        self.fetch_schedule_mock.return_value = self.response(
-            self.event("event-z"),
-            self.event("event-a"),
-            self.event("event-m"),
-            self.event("event-a"),
+        responses = (
+            (
+                self.event("event-z"),
+                self.event("event-a"),
+                self.event("event-m"),
+                self.event("event-a"),
+            ),
+            (
+                self.event("event-m"),
+                self.event("event-a"),
+                self.event("event-z"),
+            ),
         )
+        observed_event_ids: list[list[str]] = []
 
-        await self.scheduler.discover_events()
+        for events in responses:
+            async with self.session() as session, session.begin():
+                await session.execute(delete(NotificationDelivery))
+                await session.execute(delete(ProcessedScheduleEvent))
+                await session.execute(delete(ScheduleCache))
+            self.fetch_schedule_mock.return_value = self.response(*events)
+            await self.scheduler.discover_events()
+            observed_event_ids.append([event.event_id for event in await self.events()])
 
-        self.assertEqual(
-            [event.event_id for event in await self.events()],
-            ["event-a", "event-m", "event-z"],
-        )
+        self.assertEqual(observed_event_ids, [["event-a"], ["event-a"]])
+        self.assertEqual(len(await self.deliveries()), 1)
+        self.assertEqual(len(await self.caches()), 1)
 
     async def test_malformed_duplicate_before_valid_duplicate_uses_valid_member(self) -> None:
         await self.add_users((10, "3.2"))
@@ -1105,9 +1140,20 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_event_does_not_block_independent_event(self) -> None:
         await self.add_users((10, "3.2"))
+        failed_date = self.event_date
+        successful_date = failed_date + timedelta(days=1)
         self.fetch_schedule_mock.return_value = self.response(
-            self.event(1, {"3.2": {"00:00": "0"}}),
-            self.event(2, {"3.2": {"00:00": "1"}}),
+            self.event(
+                1,
+                {"3.2": {"00:00": "0"}},
+                date_graph=f"{failed_date.isoformat()}T00:00:00+03:00",
+            ),
+            self.event(
+                2,
+                {"3.2": {"00:00": "1"}},
+                date_graph=f"{successful_date.isoformat()}T00:00:00+03:00",
+            ),
+            dates=frozenset((failed_date, successful_date)),
         )
         original_commit = AsyncSession.commit
         commit_calls = 0
@@ -1124,7 +1170,9 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([event.event_id for event in await self.events()], ["2"])
         self.assertEqual([row.event_id for row in await self.deliveries()], ["2"])
-        self.assertEqual(json.loads((await self.caches())[0].times_json), {"00:00": "1"})
+        cache = (await self.caches())[0]
+        self.assertEqual(cache.date_graph, successful_date.isoformat())
+        self.assertEqual(json.loads(cache.times_json), {"00:00": "1"})
 
     async def test_incompatible_existing_event_does_not_refresh_cache(self) -> None:
         await self.add_users((10, "3.2"))
@@ -1974,8 +2022,6 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.send_message_mock.assert_not_awaited()
 
     async def test_crash_after_telegram_success_before_commit_can_duplicate(self) -> None:
-        """Document the unavoidable accepted-by-Telegram/pre-commit duplicate window."""
-
         await self.seed_delivery()
         with (
             patch.object(
