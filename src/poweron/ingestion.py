@@ -195,10 +195,12 @@ class ScheduleIngestionService:
         lock_timeout: float | None = None,
         stale_cache_lock_timeout: float = STALE_CACHE_LOCK_TIMEOUT_SECONDS,
         cold_start_lock_timeout: float = COLD_START_LOCK_TIMEOUT_SECONDS,
+        on_deliveries_created: Callable[[], None] | None = None,
     ) -> None:
         self.service = service or PowerService()
         self.session_factory = session_factory or async_session
         self.clock = clock
+        self.on_deliveries_created = on_deliveries_created
         self.lock_registry = lock_registry or group_lock_registry
         self.stale_cache_lock_timeout = (
             lock_timeout if lock_timeout is not None else stale_cache_lock_timeout
@@ -1059,6 +1061,17 @@ class ScheduleIngestionService:
             return IngestionStatus.PERSISTED
         return IngestionStatus.UNCHANGED
 
+    def _notify_delivery_worker(
+        self,
+        users: list[User],
+        persisted_event_ids: list[str],
+    ) -> None:
+        if not users or not persisted_event_ids:
+            return
+
+        if self.on_deliveries_created is not None:
+            self.on_deliveries_created()
+
     async def _ingest_locked(
         self,
         fetch: ScheduleFetchResult,
@@ -1069,7 +1082,6 @@ class ScheduleIngestionService:
         if fetch.response is None or not fetch.response.events:
             logger.debug("The schedule is empty or unavailable.")
             return IngestionResult(status=IngestionStatus.UNCHANGED)
-
         users = await self.load_users()
         discovered_at = self._clock_now()
         reconciliation = await self.reconcile_events(fetch, group, discovered_at)
@@ -1082,6 +1094,7 @@ class ScheduleIngestionService:
             persistence_failed,
             stale_authority,
         ) = await self._persist_accepted(accepted, users, discovered_at, city_id, group)
+        self._notify_delivery_worker(users, persisted_event_ids)
         if stale_authority:
             return IngestionResult(
                 status=IngestionStatus.STALE_AUTHORITY,

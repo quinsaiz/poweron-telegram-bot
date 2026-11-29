@@ -340,7 +340,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     monitor_task = None
     try:
         logger.info("Starting bot services...")
-        ingestion_service = ScheduleIngestionService(service=PowerService(resolver=group_resolver))
+        delivery_wakeup = asyncio.Event()
+        ingestion_service = ScheduleIngestionService(
+            service=PowerService(resolver=group_resolver),
+            on_deliveries_created=delivery_wakeup.set,
+        )
         configure_schedule_ingestion(ingestion_service)
         app.state.schedule_ingestion = ingestion_service
         await group_resolver.ensure_source_identity()
@@ -366,6 +370,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
                 bot,
                 startup_group_refresh_state=startup_group_refresh_state,
                 ingestion=ingestion_service,
+                delivery_wakeup=delivery_wakeup,
             )
         )
         runtime_health.set_worker("scheduler", monitor_task)

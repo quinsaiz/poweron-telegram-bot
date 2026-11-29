@@ -359,7 +359,14 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
                     await self.scheduler.run(StartupGroupRefreshState.SUCCEEDED)
 
                 self.assertEqual(self.fetch_schedule_mock.await_count, 2)
-                normal_wait.assert_awaited_once_with(self.scheduler.poll_interval)
+                normal_wait.assert_awaited_once()
+                wait_args = normal_wait.await_args
+                assert wait_args is not None
+                self.assertAlmostEqual(
+                    wait_args.args[0],
+                    self.scheduler.poll_interval,
+                    delta=0.01,
+                )
                 self.assertNotIn("fake-secret", "\n".join(logs.output))
                 self.assertEqual([event.event_id for event in await self.events()], original_events)
                 self.assertEqual(
@@ -1729,7 +1736,14 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             await self.scheduler.run()
 
         self.assertEqual(self.ensure_source_identity_mock.await_count, 2)
-        self.scheduler.sleep.assert_awaited_once_with(self.scheduler.retry_interval)
+        self.scheduler.sleep.assert_awaited_once()
+        wait_args = self.scheduler.sleep.await_args
+        assert wait_args is not None
+        self.assertAlmostEqual(
+            wait_args.args[0],
+            self.scheduler.retry_interval,
+            delta=0.01,
+        )
         delivery.assert_awaited_once_with()
         discovery.assert_awaited_once_with()
         self.assertIn("source identity check failed", "\n".join(logs.output))
@@ -1767,7 +1781,14 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             await self.scheduler.run()
 
         self.assertEqual(self.ensure_source_identity_mock.await_count, 2)
-        self.scheduler.sleep.assert_awaited_once_with(self.scheduler.retry_interval)
+        self.scheduler.sleep.assert_awaited_once()
+        wait_args = self.scheduler.sleep.await_args
+        assert wait_args is not None
+        self.assertAlmostEqual(
+            wait_args.args[0],
+            self.scheduler.retry_interval,
+            delta=0.01,
+        )
         delivery.assert_awaited_once_with()
         discovery.assert_awaited_once_with()
 
@@ -1837,7 +1858,11 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         ]
 
         async def controlled_wait(delay: float) -> None:
-            self.assertEqual(delay, self.scheduler.retry_interval)
+            self.assertAlmostEqual(
+                delay,
+                self.scheduler.retry_interval,
+                delta=0.01,
+            )
             wait_started.set()
             await release_wait.wait()
 
@@ -1884,7 +1909,17 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         ):
             await self.scheduler.run()
 
-        self.assertEqual(delays, [self.scheduler.retry_interval, self.scheduler.poll_interval])
+        self.assertEqual(len(delays), 2)
+        self.assertAlmostEqual(
+            delays[0],
+            self.scheduler.retry_interval,
+            delta=0.01,
+        )
+        self.assertAlmostEqual(
+            delays[1],
+            self.scheduler.poll_interval,
+            delta=0.01,
+        )
         self.assertEqual(scan.await_count, 2)
         discovery.assert_awaited_once_with()
 

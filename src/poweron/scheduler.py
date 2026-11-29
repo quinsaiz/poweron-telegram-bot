@@ -112,6 +112,7 @@ class ScheduleScheduler:
         retry_interval: float = STARTUP_RETRY_INTERVAL_SECONDS,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         ingestion: ScheduleIngestionService | None = None,
+        delivery_wakeup: asyncio.Event | None = None,
     ) -> None:
         self.bot = bot
         self.service = service or (ingestion.service if ingestion is not None else PowerService())
@@ -127,6 +128,7 @@ class ScheduleScheduler:
             session_factory=self.session_factory,
             clock=lambda: self.clock(),
         )
+        self.delivery_wakeup = delivery_wakeup if delivery_wakeup is not None else asyncio.Event()
         self._discovery_lock = asyncio.Lock()
         self._delivery_lock = asyncio.Lock()
         self._last_known_group: str | None = None
@@ -455,6 +457,45 @@ class ScheduleScheduler:
             return False
         return True
 
+    async def _scan_due_deliveries(self, name: str) -> bool:
+        self.delivery_wakeup.clear()
+        return await self._run_phase(name, self.process_due_deliveries)
+
+    async def _wait_for_wakeup_or_timeout(self, timeout_seconds: float) -> bool:
+        async def wait_for_timeout() -> None:
+            await self.sleep(timeout_seconds)
+
+        wake_task = asyncio.create_task(self.delivery_wakeup.wait())
+        timeout_task = asyncio.create_task(wait_for_timeout())
+        tasks = (wake_task, timeout_task)
+        try:
+            done, _ = await asyncio.wait(
+                tasks,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if wake_task in done:
+                wake_task.result()
+                return True
+            timeout_task.result()
+            return False
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _wait_for_retry_or_wakeup(self, phase_name: str) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.retry_interval
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            woke_up = await self._wait_for_wakeup_or_timeout(remaining)
+            if not woke_up:
+                return
+            await self._scan_due_deliveries(phase_name)
+
     async def _confirm_source_identity(self) -> bool:
         try:
             await self.service.group_resolver.ensure_source_identity()
@@ -474,28 +515,40 @@ class ScheduleScheduler:
     ) -> tuple[bool, bool]:
         if refresh_state is StartupGroupRefreshState.TRANSIENT_FAILURE:
             if not delivery_scanned:
-                await self._run_phase("Startup delivery scan", self.process_due_deliveries)
+                await self._scan_due_deliveries("Startup delivery scan")
                 delivery_scanned = True
-            await self.sleep(self.retry_interval)
+            await self._wait_for_retry_or_wakeup("Startup wakeup delivery scan")
             return False, delivery_scanned
-
         if refresh_state is StartupGroupRefreshState.NOT_ATTEMPTED:
             refresh_succeeded = await self._run_phase(
-                "Startup group refresh", self.service.group_resolver.ensure_group
+                "Startup group refresh",
+                self.service.group_resolver.ensure_group,
             )
             if not delivery_scanned:
-                await self._run_phase("Startup delivery scan", self.process_due_deliveries)
+                await self._scan_due_deliveries("Startup delivery scan")
                 delivery_scanned = True
             if not refresh_succeeded:
-                await self.sleep(self.retry_interval)
+                await self._wait_for_retry_or_wakeup("Startup wakeup delivery scan")
                 return False, delivery_scanned
         elif refresh_state is not StartupGroupRefreshState.SUCCEEDED:
             assert_never(refresh_state)
-
         if not delivery_scanned:
-            await self._run_phase("Startup delivery scan", self.process_due_deliveries)
+            await self._scan_due_deliveries("Startup delivery scan")
             delivery_scanned = True
         return True, delivery_scanned
+
+    async def _wait_for_poll_interval(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.poll_interval
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            woke_up = await self._wait_for_wakeup_or_timeout(remaining)
+            if not woke_up:
+                return
+            logger.debug("New notification deliveries detected; waking outbox worker")
+            await self._scan_due_deliveries("Wakeup delivery scan")
 
     async def run(
         self,
@@ -510,7 +563,7 @@ class ScheduleScheduler:
             if not identity_confirmed:
                 identity_confirmed = await self._confirm_source_identity()
                 if not identity_confirmed:
-                    await self.sleep(self.retry_interval)
+                    await self._wait_for_retry_or_wakeup("Identity retry delivery scan")
                     continue
             if not startup_phases_complete:
                 (
@@ -525,8 +578,8 @@ class ScheduleScheduler:
                     continue
             logger.debug("Checking for schedule updates...")
             await self._run_phase("Schedule discovery", self.discover_events)
-            await self._run_phase("Post-discovery delivery scan", self.process_due_deliveries)
-            await self.sleep(self.poll_interval)
+            await self._scan_due_deliveries("Post-discovery delivery scan")
+            await self._wait_for_poll_interval()
 
 
 async def check_updates_loop(
@@ -536,5 +589,10 @@ async def check_updates_loop(
         StartupGroupRefreshState.NOT_ATTEMPTED
     ),
     ingestion: ScheduleIngestionService | None = None,
+    delivery_wakeup: asyncio.Event | None = None,
 ) -> None:
-    await ScheduleScheduler(bot, ingestion=ingestion).run(startup_group_refresh_state)
+    await ScheduleScheduler(
+        bot,
+        ingestion=ingestion,
+        delivery_wakeup=delivery_wakeup,
+    ).run(startup_group_refresh_state)
