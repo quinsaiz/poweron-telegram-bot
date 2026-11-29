@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -72,12 +73,12 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("3.2", answer)
 
     async def test_today_reports_distinct_group_unavailability(self) -> None:
-        service = SimpleNamespace(
-            get_formatted_schedule=AsyncMock(return_value=(GROUP_UNAVAILABLE_MESSAGE, False))
+        ingestion = SimpleNamespace(
+            resolve_for_user=AsyncMock(return_value=SimpleNamespace(text=GROUP_UNAVAILABLE_MESSAGE))
         )
-        with patch.object(handlers, "PowerService", return_value=service):
-            await handlers.get_today_schedule(self.message)
+        await handlers.get_today_schedule(self.message, ingestion=ingestion)
 
+        ingestion.resolve_for_user.assert_awaited_once()
         self.message.answer.assert_awaited_once_with(
             GROUP_UNAVAILABLE_MESSAGE,
             parse_mode="Markdown",
@@ -85,10 +86,32 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_successful_group_discovery_preserves_no_schedule_response(self) -> None:
         no_schedule = "❌ **Графіка на 24 вересня ще немає**"
-        service = SimpleNamespace(
-            get_formatted_schedule=AsyncMock(return_value=(no_schedule, False))
+        ingestion = SimpleNamespace(
+            resolve_for_user=AsyncMock(return_value=SimpleNamespace(text=no_schedule))
         )
-        with patch.object(handlers, "PowerService", return_value=service):
-            await handlers.get_tomorrow_schedule(self.message)
+        await handlers.get_tomorrow_schedule(self.message, ingestion=ingestion)
 
+        ingestion.resolve_for_user.assert_awaited_once()
         self.message.answer.assert_awaited_once_with(no_schedule, parse_mode="Markdown")
+
+    async def test_today_and_tomorrow_resolve_kyiv_dates_through_ingestion(self) -> None:
+        now = datetime(2026, 9, 22, 21, 30, tzinfo=UTC)
+        ingestion = SimpleNamespace(
+            resolve_for_user=AsyncMock(return_value=SimpleNamespace(text="schedule"))
+        )
+        with patch.object(handlers, "kyiv_now", return_value=now):
+            await handlers.get_today_schedule(self.message, ingestion=ingestion)
+            await handlers.get_tomorrow_schedule(self.message, ingestion=ingestion)
+
+        self.assertEqual(
+            [call.args for call in ingestion.resolve_for_user.await_args_list],
+            [(123, now), (123, now + timedelta(days=1))],
+        )
+
+    async def test_configured_ingestion_is_shared_by_handlers(self) -> None:
+        configured = SimpleNamespace(resolve_for_user=AsyncMock())
+        with patch.object(handlers, "_schedule_ingestion", None):
+            handlers.configure_schedule_ingestion(configured)
+            self.assertIs(handlers.get_schedule_ingestion(), configured)
+            await handlers.get_today_schedule(self.message)
+        configured.resolve_for_user.assert_awaited_once()

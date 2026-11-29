@@ -35,7 +35,7 @@ from src.poweron.ingestion import (
     ScheduleIngestionService,
     sanitize_error,
 )
-from src.poweron.service import PowerService, ScheduleFetchResult
+from src.poweron.service import PowerService
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -46,9 +46,7 @@ if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
     from sqlalchemy.sql.elements import ColumnElement
 
-    from src.database.models import ProcessedScheduleEvent
     from src.poweron.schemas import ScheduleMember
-    from src.poweron.service import UsableScheduleEvent
 
 logger = setup_logger(__name__, settings.LOG_LEVEL)
 
@@ -193,10 +191,11 @@ class ScheduleScheduler:
             old_group = None
             if getattr(refresh, "group_changed", False):
                 old_group = getattr(refresh, "previous_group", None)
-            if old_group is None and hasattr(self.service.group_resolver, "consume_group_change"):
+            pending = None
+            if hasattr(self.service.group_resolver, "consume_group_change"):
                 pending = self.service.group_resolver.consume_group_change()
-                if pending is not None:
-                    old_group = pending[0]
+            if old_group is None and pending is not None:
+                old_group = pending[0]
             if (
                 old_group is None
                 and self._last_known_group is not None
@@ -204,7 +203,6 @@ class ScheduleScheduler:
             ):
                 old_group = self._last_known_group
             self._last_known_group = group
-
             if old_group is not None:
                 logger.info(
                     "Group changed from %s to %s — clearing stale data and notifying users",
@@ -236,35 +234,6 @@ class ScheduleScheduler:
         discovered_at: datetime,
     ) -> PreparedEvent | None:
         return self.ingestion.prepare_event(event, group, relevant_dates, discovered_at)
-
-    @staticmethod
-    def _snapshot_key(prepared: PreparedEvent) -> tuple[object, ...]:
-        return ScheduleIngestionService.snapshot_key(prepared)
-
-    async def _reconcile_events(
-        self,
-        fetch: ScheduleFetchResult,
-        group: str,
-        discovered_at: datetime,
-    ) -> list[PreparedEvent]:
-        result = await self.ingestion.reconcile_events(fetch, group, discovered_at)
-        return list(result.accepted)
-
-    async def _persist_existing_event(
-        self,
-        session: AsyncSession,
-        existing: ProcessedScheduleEvent,
-        usable: UsableScheduleEvent,
-        recipient_group: str,
-        deliveries: list[NotificationDelivery],
-    ) -> EventPersistenceResult:
-        return await self.ingestion.persist_existing_event(
-            session,
-            existing,
-            usable,
-            recipient_group,
-            deliveries,
-        )
 
     async def _persist_event(
         self,
@@ -298,15 +267,6 @@ class ScheduleScheduler:
             expected_group,
             blocked_date_groups=blocked_date_groups,
         )
-
-    async def _persist_usable_events(
-        self,
-        fetch: ScheduleFetchResult,
-        city_id: int,
-        group: str,
-    ) -> int:
-        result = await self.ingestion.ingest(fetch, group=group, city_id=city_id)
-        return len(result.persisted_event_ids)
 
     async def _due_delivery_ids(self, now: datetime) -> list[int]:
         now = _as_utc(now)
@@ -377,12 +337,15 @@ class ScheduleScheduler:
         retry_after: float | None = None,
     ) -> None:
         completed_at = _as_utc(completed_at)
-        new_attempt_count = attempt.attempt_count + 1
-        exhausted = new_attempt_count >= MAX_TRANSIENT_ATTEMPTS
+        flood_controlled = retry_after is not None
+        new_attempt_count = attempt.attempt_count if flood_controlled else attempt.attempt_count + 1
+        # DeliveryAttempt.attempt_count / NotificationDelivery.attempt_count tracks
+        # counted send attempts, excluding Telegram flood-control responses.
+        # TelegramRetryAfter does not increment the counter and only updates next_attempt_at.
+        # Successful sends and terminal failures also increment the counter.
+        exhausted = not flood_controlled and new_attempt_count >= MAX_TRANSIENT_ATTEMPTS
         delay = (
-            max(0.0, retry_after)
-            if retry_after is not None
-            else float(_retry_delay(new_attempt_count))
+            max(0.0, retry_after) if flood_controlled else float(_retry_delay(new_attempt_count))
         )
         async with self.session_factory() as session, session.begin():
             result = await session.execute(
@@ -438,9 +401,6 @@ class ScheduleScheduler:
                     attempt.event_id,
                     attempt.chat_id,
                 )
-            # Terminal Telegram errors still remove the subscriber.  The delivery
-            # update above is identity-guarded, so a replacement row keeps its own
-            # status even when this stale attempt reports the chat as unreachable.
             await session.execute(delete(User).where(User.chat_id == attempt.chat_id))
 
     async def _deliver_one(self, delivery_id: int) -> bool:
@@ -575,5 +535,6 @@ async def check_updates_loop(
     startup_group_refresh_state: StartupGroupRefreshState = (
         StartupGroupRefreshState.NOT_ATTEMPTED
     ),
+    ingestion: ScheduleIngestionService | None = None,
 ) -> None:
-    await ScheduleScheduler(bot).run(startup_group_refresh_state)
+    await ScheduleScheduler(bot, ingestion=ingestion).run(startup_group_refresh_state)

@@ -887,7 +887,6 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         )
         for result in EventPersistenceResult:
             self.assertFalse(hasattr(result, "cache_compatible"))
-        # Exercise the retired two-argument constructor at runtime.
         self.assertRaises(ValueError, EventPersistenceResult, "created", True)
 
     async def test_discovery_caches_only_the_authoritative_group(self) -> None:
@@ -1460,7 +1459,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
         rows = {row.chat_id: row for row in await self.deliveries()}
         self.assertEqual(rows[10].status, DeliveryStatus.PENDING.value)
-        self.assertEqual(rows[10].attempt_count, 1)
+        self.assertEqual(rows[10].attempt_count, 0)
         self.assertEqual(self.aware(rows[10].next_attempt_at), self.now + timedelta(seconds=37))
         self.assertEqual(rows[20].status, DeliveryStatus.SENT.value)
 

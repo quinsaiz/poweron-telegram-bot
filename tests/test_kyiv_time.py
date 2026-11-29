@@ -109,7 +109,9 @@ class HandlerKyivDateTests(unittest.IsolatedAsyncioTestCase):
         handler: Callable[[types.Message], Awaitable[None]],
         now: datetime,
     ) -> datetime:
-        service = SimpleNamespace(get_formatted_schedule=AsyncMock(return_value=("schedule", True)))
+        ingestion = SimpleNamespace(
+            resolve_for_user=AsyncMock(return_value=SimpleNamespace(text="schedule"))
+        )
         message = types.Message.model_construct(
             message_id=1,
             date=now,
@@ -117,14 +119,14 @@ class HandlerKyivDateTests(unittest.IsolatedAsyncioTestCase):
             from_user=types.User(id=123, is_bot=False, first_name="Test"),
         )
         with (
-            patch.object(handlers, "PowerService", return_value=service),
+            patch.object(handlers, "get_schedule_ingestion", return_value=ingestion),
             patch.object(handlers, "kyiv_now", return_value=as_kyiv(now)),
             patch.object(types.Message, "answer", new_callable=AsyncMock),
         ):
             await handler(message)
 
-        service.get_formatted_schedule.assert_awaited_once()
-        requested = service.get_formatted_schedule.await_args.args[1]
+        ingestion.resolve_for_user.assert_awaited_once()
+        requested = ingestion.resolve_for_user.await_args.args[1]
         assert isinstance(requested, datetime)
         self.assertIs(requested.tzinfo, KYIV_TZ)
         return requested

@@ -30,7 +30,7 @@ from src.poweron.utils import format_date_ua, format_schedule, get_current_statu
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 logger = setup_logger(__name__, settings.LOG_LEVEL)
 TIME_PATTERN = re.compile(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]")
@@ -109,8 +109,13 @@ class PowerService:
         date_str: str,
         group: str,
         allow_stale: bool = False,
+        *,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
+        now: datetime | None = None,
     ) -> tuple[dict[str, str] | None, datetime | None]:
-        async with async_session() as session:
+        factory = session_factory or async_session
+        current = utc_now() if now is None else now
+        async with factory() as session:
             result = await session.execute(
                 select(ScheduleCache).where(
                     ScheduleCache.date_graph == date_str, ScheduleCache.group == group
@@ -123,7 +128,7 @@ class PowerService:
                 if cache_time.tzinfo is None:
                     cache_time = cache_time.replace(tzinfo=UTC)
 
-                time_diff = (utc_now() - cache_time).total_seconds()
+                time_diff = (current - cache_time).total_seconds()
 
                 if time_diff >= 1800 and not allow_stale:
                     logger.debug(f"Cache EXPIRED for {date_str} (age: {int(time_diff)}s)")

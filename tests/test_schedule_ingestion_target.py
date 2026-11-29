@@ -40,7 +40,11 @@ with patch.dict(
     from src.poweron.groups import GroupRefreshResult, PowerOnGroupResolver
     from src.poweron.scheduler import DeliveryStatus, ScheduleScheduler
     from src.poweron.schemas import ScheduleResponse
-    from src.poweron.service import PowerService, ScheduleFetchResult
+    from src.poweron.service import (
+        GROUP_UNAVAILABLE_MESSAGE,
+        PowerService,
+        ScheduleFetchResult,
+    )
 
 if TYPE_CHECKING:
     from src.poweron.ingestion import IngestionResult
@@ -430,7 +434,6 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(first_commit_started.wait(), timeout=2.0)
             second = asyncio.create_task(run_second())
             await asyncio.wait_for(second_caller_started.wait(), timeout=2.0)
-            # The second caller is already suspended on the shared group lock.
             self.assertEqual(commit_calls, 1)
             self.assertFalse(second.done())
             release_first_commit.set()
@@ -441,12 +444,6 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(await self.events()), 1)
         self.assertEqual(len(await self.deliveries()), 1)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Phase 3 target: handler lock-timeout fallback via resolve_for_user is not implemented"
-        ),
-    )
     async def test_stale_cache_is_returned_when_lock_acquisition_times_out(self) -> None:
         ingestion = self.make_ingestion(lock_timeout=0.05)
         await self.add_users(10)
@@ -488,12 +485,6 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("📅 **Графік на 22 вересня**", resolution.text)
         self.assertIn("🟢 Є світло", resolution.text)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Phase 3 target: handler lock-timeout fallback via resolve_for_user is not implemented"
-        ),
-    )
     async def test_cold_start_lock_timeout_is_bounded(self) -> None:
         ingestion = self.make_ingestion(lock_timeout=0.05)
         await self.add_users(10)
@@ -733,8 +724,6 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(first_fetch_started.wait(), timeout=2.0)
         second = asyncio.create_task(run_second())
         await asyncio.wait_for(second_caller_started.wait(), timeout=2.0)
-        # run_second runs synchronously up to the lock acquisition, so reaching
-        # second_caller_started proves the second caller is already waiting.
         self.assertEqual(fetch_calls, 1)
         release_first_fetch.set()
         first_result, second_result = await asyncio.gather(first, second)
@@ -894,3 +883,448 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
                 valid_date.isoformat(): {"00:00": "1"},
             },
         )
+
+    async def test_cache_refresh_failure_direct_renders_persisted_and_unchanged_snapshots(
+        self,
+    ) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        await self.seed_cache({"00:00": "0"}, age_minutes=31)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+
+        with patch.object(
+            self.service,
+            "upsert_schedule_cache",
+            side_effect=OperationalError("INSERT", {}, Exception("cache write failed")),
+        ):
+            first = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+            second = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertTrue(first.ok)
+        self.assertEqual(first.source, module.ScheduleSource.FETCHED)
+        self.assertEqual(first.status, module.IngestionStatus.PERSISTED)
+        self.assertIn("🔴 Немає світла", first.text)
+        self.assertNotIn("🟢 Є світло", first.text)
+
+        self.assertTrue(second.ok)
+        self.assertEqual(second.source, module.ScheduleSource.FETCHED)
+        self.assertEqual(second.status, module.IngestionStatus.UNCHANGED)
+        self.assertIn("🔴 Немає світла", second.text)
+
+        self.assertEqual([event.event_id for event in await self.events()], ["1"])
+        self.assertEqual(len(await self.deliveries()), 1)
+        caches = await self.caches()
+        self.assertEqual(len(caches), 1)
+        self.assertEqual(json.loads(caches[0].times_json), {"00:00": "0"})
+
+    async def test_event_persistence_failure_direct_renders_without_caching(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+
+        async def fail_commit(_session: AsyncSession) -> None:
+            raise OperationalError("COMMIT", {}, Exception("simulated"))
+
+        with patch.object(AsyncSession, "commit", fail_commit):
+            resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertTrue(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.FETCHED)
+        self.assertEqual(resolution.status, module.IngestionStatus.PERSISTENCE_FAILED)
+        self.assertIn("🔴 Немає світла", resolution.text)
+        self.assertEqual(await self.events(), [])
+        self.assertEqual(await self.deliveries(), [])
+        self.assertEqual(await self.caches(), [])
+
+    async def test_existing_incompatible_event_is_never_directly_rendered(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        other_date = self.event_date + timedelta(days=1)
+        async with self.session() as session, session.begin():
+            session.add(
+                ProcessedScheduleEvent(
+                    event_id="1",
+                    date_graph="2026-09-21T00:00:00+03:00",
+                    snapshot_hash=None,
+                    created_at=self.now,
+                )
+            )
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}}),
+            self.event(
+                2,
+                {"3.2": {"00:00": "10"}},
+                date_graph=f"{other_date.isoformat()}T00:00:00+03:00",
+            ),
+            dates=frozenset((self.event_date, other_date)),
+        )
+
+        original_commit = AsyncSession.commit
+        commit_calls = 0
+
+        async def fail_second_event_commit(session: AsyncSession) -> None:
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 2:
+                raise OperationalError("COMMIT", {}, Exception("simulated"))
+            await original_commit(session)
+
+        with patch.object(AsyncSession, "commit", fail_second_event_commit):
+            incompatible_resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(incompatible_resolution.ok)
+        self.assertEqual(incompatible_resolution.source, module.ScheduleSource.NO_SCHEDULE)
+        self.assertEqual(incompatible_resolution.status, module.IngestionStatus.PERSISTENCE_FAILED)
+        self.assertNotIn("🔴 Немає світла", incompatible_resolution.text)
+        self.assertEqual([event.event_id for event in await self.events()], ["1"])
+        self.assertEqual(await self.caches(), [])
+
+        with patch.object(AsyncSession, "commit", fail_second_event_commit):
+            commit_calls = 0
+            failed_resolution = await ingestion.resolve_for_user(
+                chat_id=10,
+                date=self.now + timedelta(days=1),
+            )
+
+        self.assertTrue(failed_resolution.ok)
+        self.assertEqual(failed_resolution.source, module.ScheduleSource.FETCHED)
+        self.assertEqual(failed_resolution.status, module.IngestionStatus.PERSISTENCE_FAILED)
+        self.assertIn("🟡 Перемикання", failed_resolution.text)
+
+    async def test_ambiguous_snapshots_are_never_directly_rendered(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        await self.seed_cache({"00:00": "10"}, age_minutes=31)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "0"}}),
+            self.event(2, {"3.2": {"00:00": "1"}}),
+        )
+
+        resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertTrue(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.STALE_CACHE)
+        self.assertEqual(resolution.status, module.IngestionStatus.CONFLICT)
+        self.assertIn("🟡 Перемикання", resolution.text)
+        self.assertEqual(await self.events(), [])
+        self.assertEqual(await self.deliveries(), [])
+
+    async def test_ambiguous_snapshots_without_stale_cache_return_no_schedule(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "0"}}),
+            self.event(2, {"3.2": {"00:00": "1"}}),
+        )
+
+        resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.NO_SCHEDULE)
+        self.assertEqual(resolution.status, module.IngestionStatus.CONFLICT)
+        self.assertEqual(await self.caches(), [])
+
+    async def test_one_failed_event_does_not_block_valid_independent_snapshots(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        valid_date = self.event_date + timedelta(days=1)
+        fetch = self.response(
+            self.event(1, {"3.2": {"00:00": "0"}}),
+            self.event(
+                2,
+                {"3.2": {"00:00": "1"}},
+                date_graph=f"{valid_date.isoformat()}T00:00:00+03:00",
+            ),
+            dates=frozenset((self.event_date, valid_date)),
+        )
+        self.fetch_schedule_mock.return_value = fetch
+
+        original_commit = AsyncSession.commit
+        commit_calls = 0
+
+        async def fail_first_commit(session: AsyncSession) -> None:
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                raise OperationalError("COMMIT", {}, Exception("first event commit failed"))
+            await original_commit(session)
+
+        with patch.object(AsyncSession, "commit", fail_first_commit):
+            failed_date_resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertTrue(failed_date_resolution.ok)
+        self.assertEqual(failed_date_resolution.source, module.ScheduleSource.FETCHED)
+        self.assertEqual(failed_date_resolution.status, module.IngestionStatus.PERSISTENCE_FAILED)
+        self.assertIn("🟢 Є світло", failed_date_resolution.text)
+
+        self.assertEqual([event.event_id for event in await self.events()], ["2"])
+        self.assertEqual([delivery.event_id for delivery in await self.deliveries()], ["2"])
+        caches = {cache.date_graph: json.loads(cache.times_json) for cache in await self.caches()}
+        self.assertEqual(caches, {valid_date.isoformat(): {"00:00": "1"}})
+
+        self.fetch_schedule_mock.side_effect = AssertionError("valid date must hit fresh cache")
+        valid_date_resolution = await ingestion.resolve_for_user(
+            chat_id=10,
+            date=self.now + timedelta(days=1),
+        )
+        self.assertTrue(valid_date_resolution.ok)
+        self.assertEqual(valid_date_resolution.source, module.ScheduleSource.FRESH_CACHE)
+        self.assertIn("🔴 Немає світла", valid_date_resolution.text)
+
+    async def test_authority_change_after_ingestion_prevents_returning_post_ingestion_cache(
+        self,
+    ) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+        original_refresh_cache = ingestion.refresh_cache
+
+        async def refresh_then_change_group(*args: object, **kwargs: object) -> None:
+            await original_refresh_cache(*args, **kwargs)
+            await self.set_authority("4.1")
+
+        with patch.object(ingestion, "refresh_cache", side_effect=refresh_then_change_group):
+            resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.UNAVAILABLE)
+        self.assertEqual(resolution.text, module.SCHEDULE_UNAVAILABLE_MESSAGE)
+
+    async def test_authority_change_after_lock_wait_prevents_returning_fresh_cache(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        lock = ingestion.lock_registry.lock_for("3.2")
+        await lock.acquire()
+
+        waiting_on_lock = asyncio.Event()
+        original_try_acquire = ingestion._try_acquire_lock
+        original_read_cache = ingestion._read_cache
+
+        async def signal_wait_and_acquire(lock_obj: asyncio.Lock, wait_seconds: float) -> bool:
+            waiting_on_lock.set()
+            return await original_try_acquire(lock_obj, wait_seconds)
+
+        async def read_cache_and_flip_authority(
+            date_str: str,
+            group: str,
+            *,
+            allow_stale: bool,
+        ) -> object:
+            cached = await original_read_cache(date_str, group, allow_stale=allow_stale)
+            if not allow_stale and cached is not None:
+                await self.set_authority("4.1")
+            return cached
+
+        with patch.object(ingestion, "_try_acquire_lock", side_effect=signal_wait_and_acquire):
+            task = asyncio.create_task(ingestion.resolve_for_user(chat_id=10, date=self.now))
+            try:
+                await asyncio.wait_for(waiting_on_lock.wait(), timeout=2.0)
+                await asyncio.sleep(0)
+                await self.seed_cache({"00:00": "1"}, age_minutes=1)
+                with patch.object(
+                    ingestion,
+                    "_read_cache",
+                    side_effect=read_cache_and_flip_authority,
+                ):
+                    lock.release()
+                    resolution = await asyncio.wait_for(task, timeout=1.0)
+            finally:
+                if lock.locked():
+                    lock.release()
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.UNAVAILABLE)
+        self.assertEqual(resolution.text, module.SCHEDULE_UNAVAILABLE_MESSAGE)
+
+    async def test_authority_change_before_direct_render_returns_unavailable(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+
+        async def skip_cache_and_change_group(*args: object, **kwargs: object) -> None:
+            del args, kwargs
+            await self.set_authority("4.1")
+
+        with patch.object(
+            ingestion,
+            "refresh_cache",
+            side_effect=skip_cache_and_change_group,
+        ):
+            resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.UNAVAILABLE)
+        self.assertEqual(resolution.text, module.SCHEDULE_UNAVAILABLE_MESSAGE)
+
+    async def test_stale_authority_without_stale_cache_returns_unavailable(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+
+        async def fetch_then_change_group(
+            _group: str,
+            _date: datetime | None = None,
+        ) -> ScheduleFetchResult:
+            await self.set_authority("4.1")
+            return self.response(self.event(1, {"3.2": {"00:00": "1"}}))
+
+        self.fetch_schedule_mock.side_effect = fetch_then_change_group
+        resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.UNAVAILABLE)
+        self.assertEqual(resolution.status, module.IngestionStatus.STALE_AUTHORITY)
+        self.assertEqual(resolution.text, module.SCHEDULE_UNAVAILABLE_MESSAGE)
+
+    def test_user_facing_ukrainian_constants_contain_real_unicode(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion()
+        no_schedule = ingestion._no_schedule_resolution(self.now, self.event_date)
+        caption = self.service.render_schedule_caption(
+            {"00:00": "0"},
+            "3.2",
+            self.event_date,
+            self.now,
+            now=self.now,
+        )
+        notification = self.service.render_notification(
+            {"00:00": "1"},
+            "3.2",
+            self.event_date,
+            self.now,
+            now=self.now,
+        )
+        texts = (
+            module.SCHEDULE_UNAVAILABLE_MESSAGE,
+            GROUP_UNAVAILABLE_MESSAGE,
+            no_schedule.text,
+            caption,
+            notification,
+        )
+        self.assertIn("Графік тимчасово недоступний", module.SCHEDULE_UNAVAILABLE_MESSAGE)
+        self.assertIn("Інформація про групу тимчасово недоступна", GROUP_UNAVAILABLE_MESSAGE)
+        self.assertIn("Графіка на 22 вересня ще немає", no_schedule.text)
+        for text in texts:
+            self.assertNotRegex(text, r"<[0-9A-Fa-f]{2}>")
+            self.assertNotIn("\ufffd", text)
+            self.assertTrue(any("\u0400" <= char <= "\u04ff" for char in text))
+
+    async def test_lock_timeout_returns_fresh_cache_when_stale_cache_was_refreshed(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion(lock_timeout=0.0)
+        await self.seed_cache({"00:00": "0"}, age_minutes=31)
+        lock = ingestion.lock_registry.lock_for("3.2")
+        await lock.acquire()
+
+        waiting_on_lock = asyncio.Event()
+        cache_refreshed = asyncio.Event()
+        original_try_acquire = ingestion._try_acquire_lock
+
+        async def wait_for_refresh_then_timeout(
+            lock_obj: asyncio.Lock,
+            wait_seconds: float,
+        ) -> bool:
+            waiting_on_lock.set()
+            await cache_refreshed.wait()
+            return await original_try_acquire(lock_obj, wait_seconds)
+
+        try:
+            with patch.object(
+                ingestion,
+                "_try_acquire_lock",
+                side_effect=wait_for_refresh_then_timeout,
+            ):
+                task = asyncio.create_task(ingestion.resolve_for_user(chat_id=10, date=self.now))
+                await asyncio.wait_for(waiting_on_lock.wait(), timeout=1.0)
+                async with self.session() as session, session.begin():
+                    await self.service.upsert_schedule_cache(
+                        session,
+                        self.event_date.isoformat(),
+                        "3.2",
+                        {"00:00": "1"},
+                        self.now,
+                    )
+                cache_refreshed.set()
+                resolution = await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            if lock.locked():
+                lock.release()
+
+        self.assertTrue(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.FRESH_CACHE)
+        self.assertIn("🔴 Немає світла", resolution.text)
+        self.assertNotIn("🟢 Є світло", resolution.text)
+
+    async def test_lock_timeout_on_cold_start_returns_fresh_cache_when_created(self) -> None:
+        module = require_ingestion_module()
+        ingestion = self.make_ingestion(lock_timeout=0.0)
+        lock = ingestion.lock_registry.lock_for("3.2")
+        await lock.acquire()
+
+        waiting_on_lock = asyncio.Event()
+        cache_created = asyncio.Event()
+        original_try_acquire = ingestion._try_acquire_lock
+
+        async def wait_for_create_then_timeout(
+            lock_obj: asyncio.Lock,
+            wait_seconds: float,
+        ) -> bool:
+            waiting_on_lock.set()
+            await cache_created.wait()
+            return await original_try_acquire(lock_obj, wait_seconds)
+
+        try:
+            with patch.object(
+                ingestion,
+                "_try_acquire_lock",
+                side_effect=wait_for_create_then_timeout,
+            ):
+                task = asyncio.create_task(ingestion.resolve_for_user(chat_id=10, date=self.now))
+                await asyncio.wait_for(waiting_on_lock.wait(), timeout=1.0)
+                await self.seed_cache({"00:00": "1"}, age_minutes=0)
+                cache_created.set()
+                resolution = await asyncio.wait_for(task, timeout=1.0)
+        finally:
+            if lock.locked():
+                lock.release()
+
+        self.assertTrue(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.FRESH_CACHE)
+        self.assertIn("🔴 Немає світла", resolution.text)
+
+    async def test_resolve_for_user_handles_uncaught_db_error_from_group_resolver(self) -> None:
+        module = require_ingestion_module()
+        resolver = PowerOnGroupResolver(session_factory=self.session, clock=lambda: self.now)
+        service = PowerService(resolver=resolver)
+        ingestion = module.ScheduleIngestionService(
+            service=service,
+            session_factory=self.session,
+            clock=lambda: self.now,
+        )
+
+        with patch.object(
+            resolver,
+            "_load_or_create_source",
+            side_effect=OperationalError("SELECT", {}, Exception("db unavailable")),
+        ):
+            resolution = await ingestion.resolve_for_user(chat_id=10, date=self.now)
+
+        self.assertFalse(resolution.ok)
+        self.assertEqual(resolution.source, module.ScheduleSource.UNAVAILABLE)
+        self.assertEqual(resolution.text, module.SCHEDULE_UNAVAILABLE_MESSAGE)

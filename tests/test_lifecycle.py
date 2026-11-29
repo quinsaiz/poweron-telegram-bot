@@ -27,6 +27,7 @@ with patch.dict(
         check_updates_loop,
     )
     from src.poweron.service import PowerService
+    from src.telegram import handlers
     from src.telegram.middlewares import AntiFloodMiddleware
 
 
@@ -65,12 +66,15 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.monitor_finished = asyncio.Event()
         self.monitor_task: asyncio.Task[object] | None = None
         self.monitor_refresh_state: StartupGroupRefreshState | None = None
+        self.monitor_ingestion: object | None = None
 
         async def monitor(
             _bot: Bot,
             *,
             startup_group_refresh_state: StartupGroupRefreshState,
+            ingestion: object | None = None,
         ) -> None:
+            self.monitor_ingestion = ingestion
             self.monitor_task = asyncio.current_task()
             self.monitor_refresh_state = startup_group_refresh_state
             self.monitor_started.set()
@@ -104,6 +108,8 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
                 await self.monitor_started.wait()
                 assert self.monitor_task is not None
                 self.assertFalse(self.monitor_task.done())
+                self.assertIs(self.monitor_ingestion, main.app.state.schedule_ingestion)
+                self.assertIs(handlers.get_schedule_ingestion(), self.monitor_ingestion)
 
         assert self.dispatcher.options is not None
         assert self.dispatcher.polling_task is not None
@@ -155,7 +161,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             _bot: Bot,
             *,
             startup_group_refresh_state: StartupGroupRefreshState,
+            ingestion: object | None = None,
         ) -> None:
+            del ingestion
             self.monitor_task = asyncio.current_task()
             self.monitor_refresh_state = startup_group_refresh_state
             self.monitor_started.set()
@@ -316,7 +324,9 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
             _bot: Bot,
             *,
             startup_group_refresh_state: StartupGroupRefreshState,
+            ingestion: object | None = None,
         ) -> None:
+            del ingestion
             self.assertIs(startup_group_refresh_state, StartupGroupRefreshState.SUCCEEDED)
             raise ValueError("scheduler failed")
 
@@ -503,7 +513,7 @@ class RuntimeHealthTests(unittest.IsolatedAsyncioTestCase):
 class RuntimeAnnotationTests(unittest.TestCase):
     def test_lifespan_annotations_can_be_inspected(self) -> None:
         signature = inspect.signature(main.lifespan)
-        self.assertIn("_", signature.parameters)
+        self.assertIn("app", signature.parameters)
         self.assertIn("return", main.lifespan.__annotations__)
 
     def test_scheduler_annotations_can_be_evaluated(self) -> None:

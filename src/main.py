@@ -15,8 +15,11 @@ from src.database.engine import engine
 from src.database.errors import TRANSIENT_DATABASE_EXCEPTIONS
 from src.logger import setup_logger
 from src.poweron.groups import group_resolver
+from src.poweron.ingestion import ScheduleIngestionService
 from src.poweron.scheduler import StartupGroupRefreshState, check_updates_loop
+from src.poweron.service import PowerService
 from src.telegram.bot import bot, dp
+from src.telegram.handlers import configure_schedule_ingestion
 from src.telegram.handlers import router as telegram_router
 from src.telegram.middlewares import AntiFloodMiddleware
 
@@ -330,13 +333,16 @@ async def _shutdown(
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     runtime_health = RuntimeHealth()
-    _.state.runtime_health = runtime_health
+    app.state.runtime_health = runtime_health
     polling_task = None
     monitor_task = None
     try:
         logger.info("Starting bot services...")
+        ingestion_service = ScheduleIngestionService(service=PowerService(resolver=group_resolver))
+        configure_schedule_ingestion(ingestion_service)
+        app.state.schedule_ingestion = ingestion_service
         await group_resolver.ensure_source_identity()
         startup_group_refresh_state = StartupGroupRefreshState.SUCCEEDED
         try:
@@ -359,6 +365,7 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None]:
             check_updates_loop(
                 bot,
                 startup_group_refresh_state=startup_group_refresh_state,
+                ingestion=ingestion_service,
             )
         )
         runtime_health.set_worker("scheduler", monitor_task)

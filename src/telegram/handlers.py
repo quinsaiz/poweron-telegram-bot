@@ -8,10 +8,25 @@ from src.config import settings
 from src.database.engine import async_session
 from src.database.models import User
 from src.domain_time import kyiv_now
+from src.poweron.ingestion import ScheduleIngestionService
 from src.poweron.service import PowerService
 from src.telegram.utils import get_main_keyboard
 
 router = Router()
+
+_schedule_ingestion: ScheduleIngestionService | None = None
+
+
+def configure_schedule_ingestion(service: ScheduleIngestionService) -> None:
+    global _schedule_ingestion
+    _schedule_ingestion = service
+
+
+def get_schedule_ingestion() -> ScheduleIngestionService:
+    global _schedule_ingestion
+    if _schedule_ingestion is None:
+        _schedule_ingestion = ScheduleIngestionService()
+    return _schedule_ingestion
 
 
 def _refresh_interval_text(seconds: int) -> str:
@@ -76,24 +91,30 @@ async def cmd_help(message: types.Message) -> None:
 
 
 @router.message(Command("today"))
-async def get_today_schedule(message: types.Message) -> None:
+async def get_today_schedule(
+    message: types.Message,
+    ingestion: ScheduleIngestionService | None = None,
+) -> None:
     if not message.from_user:
         return
 
-    service = PowerService()
-    text, _ = await service.get_formatted_schedule(message.from_user.id, kyiv_now())
-    await message.answer(text, parse_mode="Markdown")
+    service = ingestion or get_schedule_ingestion()
+    resolution = await service.resolve_for_user(message.from_user.id, kyiv_now())
+    await message.answer(resolution.text, parse_mode="Markdown")
 
 
 @router.message(Command("tomorrow"))
-async def get_tomorrow_schedule(message: types.Message) -> None:
+async def get_tomorrow_schedule(
+    message: types.Message,
+    ingestion: ScheduleIngestionService | None = None,
+) -> None:
     if not message.from_user:
         return
 
-    service = PowerService()
+    service = ingestion or get_schedule_ingestion()
     tomorrow = kyiv_now() + timedelta(days=1)
-    text, _ = await service.get_formatted_schedule(message.from_user.id, tomorrow)
-    await message.answer(text, parse_mode="Markdown")
+    resolution = await service.resolve_for_user(message.from_user.id, tomorrow)
+    await message.answer(resolution.text, parse_mode="Markdown")
 
 
 @router.message(F.text.lower().in_(["допомога", "help"]))

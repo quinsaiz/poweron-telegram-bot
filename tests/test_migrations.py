@@ -639,7 +639,7 @@ class EntrypointTests(unittest.TestCase):
             order.read_text().splitlines(),
             [
                 "alembic upgrade head",
-                "uvicorn src.main:app --host 0.0.0.0 --port 9999",
+                "uvicorn src.main:app --host 0.0.0.0 --port 9999 --workers 1",
             ],
         )
 
@@ -662,7 +662,7 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
             arguments.read_text().strip(),
-            "src.main:app --host 0.0.0.0 --port 8765",
+            "src.main:app --host 0.0.0.0 --port 8765 --workers 1",
         )
 
     def test_uvicorn_replaces_entrypoint_shell_process(self) -> None:
