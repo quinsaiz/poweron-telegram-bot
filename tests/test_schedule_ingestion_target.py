@@ -143,6 +143,18 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         async with self.session() as session, session.begin():
             session.add_all(User(chat_id=chat_id) for chat_id in chat_ids)
 
+    async def set_notifications_enabled(self, chat_id: int, enabled: bool) -> None:
+        async with self.session() as session, session.begin():
+            user = await session.scalar(select(User).where(User.chat_id == chat_id))
+            assert user is not None
+            user.notifications_enabled = enabled
+            if not enabled:
+                user.notifications_disabled_reason = "telegram_forbidden"
+                user.notifications_disabled_at = self.now
+            else:
+                user.notifications_disabled_reason = None
+                user.notifications_disabled_at = None
+
     async def set_authority(self, group: str) -> None:
         async with self.session() as session, session.begin():
             state = await session.get(PowerOnSourceState, 1)
@@ -253,6 +265,55 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(deliveries), 2)
         self.assertEqual({delivery.chat_id for delivery in deliveries}, {10, 20})
         self.assertEqual(len(result.snapshots), 1)
+
+    async def test_load_users_returns_only_enabled_notifications(self) -> None:
+        ingestion = self.make_ingestion()
+        await self.add_users(10, 20)
+        await self.set_notifications_enabled(20, False)
+
+        users = await ingestion.load_users()
+
+        self.assertEqual([user.chat_id for user in users], [10])
+
+    async def test_inactive_users_receive_no_new_deliveries(self) -> None:
+        ingestion = self.make_ingestion()
+        await self.add_users(10, 20)
+        await self.set_notifications_enabled(20, False)
+
+        result = await ingestion.ingest(
+            self.response(self.event(1)),
+            group="3.2",
+            city_id=21005,
+        )
+
+        self.assertEqual(result.status.value, "persisted")
+        self.assertEqual([event.event_id for event in await self.events()], ["1"])
+        deliveries = await self.deliveries()
+        self.assertEqual([delivery.chat_id for delivery in deliveries], [10])
+        self.assertEqual(deliveries[0].status, DeliveryStatus.PENDING.value)
+
+    async def test_reenabled_user_receives_future_deliveries_only(self) -> None:
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        await self.set_notifications_enabled(10, False)
+
+        await ingestion.ingest(
+            self.response(self.event(1, {"3.2": {"00:00": "0"}})),
+            group="3.2",
+            city_id=21005,
+        )
+        self.assertEqual(await self.deliveries(), [])
+
+        await self.set_notifications_enabled(10, True)
+        await ingestion.ingest(
+            self.response(self.event(2, {"3.2": {"00:00": "1"}})),
+            group="3.2",
+            city_id=21005,
+        )
+
+        deliveries = await self.deliveries()
+        self.assertEqual([delivery.event_id for delivery in deliveries], ["2"])
+        self.assertEqual(deliveries[0].chat_id, 10)
 
     async def test_unchanged_event_does_not_create_duplicate_deliveries(self) -> None:
         ingestion = self.make_ingestion()
@@ -526,6 +587,7 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(elapsed, 0.5)
 
     async def test_inflight_delivery_cannot_update_replacement_delivery_row(self) -> None:
+        await self.add_users(10)
         await self.seed_delivery()
         scheduler = ScheduleScheduler(
             self.bot,
@@ -569,6 +631,7 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
     async def test_inflight_delivery_transient_failure_cannot_update_replacement_row(
         self,
     ) -> None:
+        await self.add_users(10)
         await self.seed_delivery()
         scheduler = ScheduleScheduler(
             self.bot,
@@ -593,6 +656,7 @@ class ScheduleIngestionTargetTests(unittest.IsolatedAsyncioTestCase):
     async def test_inflight_delivery_terminal_failure_cannot_update_replacement_row(
         self,
     ) -> None:
+        await self.add_users(10)
         await self.seed_delivery()
         scheduler = ScheduleScheduler(
             self.bot,

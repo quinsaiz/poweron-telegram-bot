@@ -581,7 +581,8 @@ class ScheduleIngestionService:
 
     async def load_users(self) -> list[User]:
         async with self.session_factory() as session:
-            return list((await session.execute(select(User))).scalars().all())
+            result = await session.execute(select(User).where(User.notifications_enabled.is_(True)))
+            return list(result.scalars().all())
 
     def prepare_event(
         self,
@@ -857,23 +858,7 @@ class ScheduleIngestionService:
     ) -> EventPersistenceResult:
         usable = prepared.usable
         recipient_group, message = next(iter(prepared.messages.items()))
-        deliveries = [
-            NotificationDelivery(
-                event_id=usable.event_id,
-                chat_id=user.chat_id,
-                recipient_group=recipient_group,
-                event_date=usable.event_date.isoformat(),
-                message=message,
-                status=DeliveryStatus.PENDING.value,
-                attempt_count=0,
-                next_attempt_at=None,
-                created_at=discovered_at,
-                updated_at=discovered_at,
-                sent_at=None,
-                last_error=None,
-            )
-            for user in users
-        ]
+        requested_chat_ids = {user.chat_id for user in users}
 
         try:
             async with source_authority_transaction(
@@ -888,6 +873,38 @@ class ScheduleIngestionService:
                         group,
                     )
                     return EventPersistenceResult.STALE_AUTHORITY
+                enabled_chat_ids: set[int] = set()
+                if requested_chat_ids:
+                    enabled_chat_ids = set(
+                        (
+                            await session.execute(
+                                select(User.chat_id).where(
+                                    User.chat_id.in_(requested_chat_ids),
+                                    User.notifications_enabled.is_(True),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+                deliveries = [
+                    NotificationDelivery(
+                        event_id=usable.event_id,
+                        chat_id=user.chat_id,
+                        recipient_group=recipient_group,
+                        event_date=usable.event_date.isoformat(),
+                        message=message,
+                        status=DeliveryStatus.PENDING.value,
+                        attempt_count=0,
+                        next_attempt_at=None,
+                        created_at=discovered_at,
+                        updated_at=discovered_at,
+                        sent_at=None,
+                        last_error=None,
+                    )
+                    for user in users
+                    if user.chat_id in enabled_chat_ids
+                ]
                 existing = await session.get(ProcessedScheduleEvent, usable.event_id)
                 if existing is not None:
                     return await self.persist_existing_event(

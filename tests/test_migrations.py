@@ -39,8 +39,17 @@ with patch.dict(
     from src.poweron import service as service_module
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-HEAD_REVISION = "20261120_02_event_snapshot_hash"
+HEAD_REVISION = "20261130_03_user_notifications"
+SNAPSHOT_HASH_REVISION = "20261120_02_event_snapshot_hash"
 INITIAL_REVISION = "20260925_initial_schema"
+USER_COLUMNS = {
+    "id",
+    "chat_id",
+    "notifications_enabled",
+    "notifications_disabled_reason",
+    "notifications_disabled_at",
+    "created_at",
+}
 MIGRATIONS_ROOT = PROJECT_ROOT / "migrations"
 VERSIONS_ROOT = MIGRATIONS_ROOT / "versions"
 
@@ -110,10 +119,11 @@ class StandardAlembicTests(unittest.TestCase):
         revisions = list(script.walk_revisions())
         self.assertEqual(
             [revision.revision for revision in revisions],
-            [HEAD_REVISION, INITIAL_REVISION],
+            [HEAD_REVISION, SNAPSHOT_HASH_REVISION, INITIAL_REVISION],
         )
         self.assertIsNone(revisions[-1].down_revision)
-        self.assertEqual(revisions[0].down_revision, revisions[-1].revision)
+        self.assertEqual(revisions[0].down_revision, revisions[1].revision)
+        self.assertEqual(revisions[1].down_revision, revisions[2].revision)
 
     def test_fresh_database_upgrades_from_base_to_head(self) -> None:
         self.upgrade()
@@ -254,6 +264,70 @@ class StandardAlembicTests(unittest.TestCase):
         self.assertEqual(row.date_graph, "2026-11-20T00:00:00Z")
         self.assertIsNone(row.snapshot_hash)
 
+    def test_user_notifications_migration_preserves_existing_users(self) -> None:
+        result = run_alembic(self.url, "upgrade", SNAPSHOT_HASH_REVISION)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.engine.begin() as connection:
+            connection.execute(text("INSERT INTO users (id, chat_id) VALUES (10, 101), (11, 202)"))
+
+        self.upgrade()
+
+        with self.engine.connect() as connection:
+            rows = connection.execute(
+                text(
+                    "SELECT id, chat_id, notifications_enabled, "
+                    "notifications_disabled_reason, notifications_disabled_at, created_at "
+                    "FROM users ORDER BY id"
+                )
+            ).all()
+        self.assertEqual([row.id for row in rows], [10, 11])
+        self.assertEqual([row.chat_id for row in rows], [101, 202])
+        for row in rows:
+            self.assertTrue(row.notifications_enabled)
+            self.assertIsNone(row.notifications_disabled_reason)
+            self.assertIsNone(row.notifications_disabled_at)
+            self.assertIsNone(row.created_at)
+
+        with self.engine.begin() as connection:
+            connection.execute(text("INSERT INTO users (chat_id) VALUES (303)"))
+        with self.engine.connect() as connection:
+            new_user = connection.execute(
+                text(
+                    "SELECT notifications_enabled, notifications_disabled_reason, "
+                    "notifications_disabled_at, created_at FROM users WHERE chat_id = 303"
+                )
+            ).one()
+        self.assertTrue(new_user.notifications_enabled)
+        self.assertIsNone(new_user.notifications_disabled_reason)
+        self.assertIsNone(new_user.notifications_disabled_at)
+        self.assertIsNone(new_user.created_at)
+
+    def test_user_notifications_downgrade_removes_only_new_columns(self) -> None:
+        self.upgrade()
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO users "
+                    "(id, chat_id, notifications_enabled, notifications_disabled_reason, "
+                    "notifications_disabled_at, created_at) "
+                    "VALUES (20, 505, 0, 'telegram_forbidden', "
+                    "'2026-11-30 10:00:00', '2026-11-01 09:00:00')"
+                )
+            )
+
+        downgrade = run_alembic(self.url, "downgrade", SNAPSHOT_HASH_REVISION)
+        self.assertEqual(downgrade.returncode, 0, downgrade.stderr)
+
+        inspector = inspect(self.engine)
+        self.assertEqual(
+            {column["name"] for column in inspector.get_columns("users")},
+            {"id", "chat_id"},
+        )
+        with self.engine.connect() as connection:
+            row = connection.execute(text("SELECT id, chat_id FROM users WHERE id = 20")).one()
+        self.assertEqual(row.id, 20)
+        self.assertEqual(row.chat_id, 505)
+
     def test_schedule_cache_has_only_composite_unique_constraint(self) -> None:
         self.upgrade()
 
@@ -269,7 +343,7 @@ class StandardAlembicTests(unittest.TestCase):
         )
         self.assertEqual(
             {column["name"] for column in inspector.get_columns("users")},
-            {"id", "chat_id"},
+            USER_COLUMNS,
         )
 
     def test_composite_cache_uniqueness_is_enforced(self) -> None:
@@ -389,7 +463,7 @@ class StandardAlembicTests(unittest.TestCase):
         self.assertNotIn("schedule_state", inspector.get_table_names())
         self.assertEqual(
             {column["name"] for column in inspector.get_columns("users")},
-            {"id", "chat_id"},
+            USER_COLUMNS,
         )
 
     def test_autogenerate_revision_uses_template_only_in_temporary_environment(self) -> None:

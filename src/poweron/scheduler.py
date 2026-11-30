@@ -55,6 +55,9 @@ STARTUP_RETRY_INTERVAL_SECONDS = 60
 MAX_TRANSIENT_ATTEMPTS = 5
 BASE_BACKOFF_SECONDS = 60
 MAX_BACKOFF_SECONDS = 3600
+NOTIFICATIONS_DISABLED_FORBIDDEN = "telegram_forbidden"
+NOTIFICATIONS_DISABLED_NOT_FOUND = "telegram_not_found"
+NOTIFICATIONS_DISABLED_DELIVERY_ERROR = "notifications_disabled"
 
 
 class StartupGroupRefreshState(StrEnum):
@@ -79,6 +82,12 @@ def _as_utc(value: datetime) -> datetime:
 
 def _sanitize_error(error: BaseException) -> str:
     return sanitize_error(error)
+
+
+def _notifications_disabled_reason(error: BaseException) -> str:
+    if isinstance(error, TelegramNotFound):
+        return NOTIFICATIONS_DISABLED_NOT_FOUND
+    return NOTIFICATIONS_DISABLED_FORBIDDEN
 
 
 def _retry_delay(attempt_count: int) -> int:
@@ -142,6 +151,60 @@ class ScheduleScheduler:
     async def _load_users(self) -> list[User]:
         return await self.ingestion.load_users()
 
+    async def _terminalize_pending_deliveries(
+        self,
+        session: AsyncSession,
+        *,
+        chat_id: int,
+        last_error: str,
+        completed_at: datetime,
+    ) -> int:
+        result = await session.execute(
+            update(NotificationDelivery)
+            .where(
+                NotificationDelivery.chat_id == chat_id,
+                NotificationDelivery.status == DeliveryStatus.PENDING.value,
+            )
+            .values(
+                status=DeliveryStatus.TERMINAL.value,
+                updated_at=completed_at,
+                last_error=last_error,
+                next_attempt_at=None,
+            )
+        )
+        return _affected_rows(result)
+
+    async def _disable_user_notifications(
+        self,
+        session: AsyncSession,
+        *,
+        chat_id: int,
+        reason: str,
+        error: BaseException,
+        disabled_at: datetime,
+    ) -> None:
+        disabled_at = _as_utc(disabled_at)
+        await session.execute(
+            update(User)
+            .where(User.chat_id == chat_id)
+            .values(
+                notifications_enabled=False,
+                notifications_disabled_reason=reason,
+                notifications_disabled_at=disabled_at,
+            )
+        )
+        terminated = await self._terminalize_pending_deliveries(
+            session,
+            chat_id=chat_id,
+            last_error=_sanitize_error(error),
+            completed_at=disabled_at,
+        )
+        logger.info(
+            "Disabled notifications for reason=%s; terminated %d pending deliveries",
+            reason,
+            terminated,
+        )
+
     async def _clear_stale_group_data(self, old_group: str, city_id: int) -> None:
         try:
             async with source_state_write_transaction(self.session_factory) as session:
@@ -171,12 +234,18 @@ class ScheduleScheduler:
                 await self.bot.send_message(user.chat_id, message, parse_mode="Markdown")
             except asyncio.CancelledError:
                 raise
-            except TelegramForbiddenError, TelegramNotFound:
+            except (TelegramForbiddenError, TelegramNotFound) as error:
                 try:
                     async with self.session_factory() as session, session.begin():
-                        await session.execute(delete(User).where(User.chat_id == user.chat_id))
+                        await self._disable_user_notifications(
+                            session,
+                            chat_id=user.chat_id,
+                            reason=_notifications_disabled_reason(error),
+                            error=error,
+                            disabled_at=self._clock_now(),
+                        )
                 except Exception:
-                    logger.exception("Could not remove blocked user chat_id=%s", user.chat_id)
+                    logger.exception("Could not disable notifications for chat_id=%s", user.chat_id)
             except Exception:
                 logger.exception(
                     "Could not send group-change notification to chat_id=%s", user.chat_id
@@ -298,6 +367,25 @@ class ScheduleScheduler:
                 )
             ):
                 return None
+            notifications_enabled = await session.scalar(
+                select(User.notifications_enabled).where(User.chat_id == delivery.chat_id)
+            )
+            if notifications_enabled is not True:
+                terminated = await self._terminalize_pending_deliveries(
+                    session,
+                    chat_id=delivery.chat_id,
+                    last_error=NOTIFICATIONS_DISABLED_DELIVERY_ERROR,
+                    completed_at=now,
+                )
+                await session.commit()
+                logger.info(
+                    "Skipping delivery id=%s for chat_id=%s with notifications disabled; "
+                    "terminated %d pending deliveries",
+                    delivery.id,
+                    delivery.chat_id,
+                    terminated,
+                )
+                return None
             return DeliveryAttempt(
                 id=delivery.id,
                 event_id=delivery.event_id,
@@ -403,7 +491,14 @@ class ScheduleScheduler:
                     attempt.event_id,
                     attempt.chat_id,
                 )
-            await session.execute(delete(User).where(User.chat_id == attempt.chat_id))
+                return
+            await self._disable_user_notifications(
+                session,
+                chat_id=attempt.chat_id,
+                reason=_notifications_disabled_reason(error),
+                error=error,
+                disabled_at=completed_at,
+            )
 
     async def _deliver_one(self, delivery_id: int) -> bool:
         attempt = await self._load_due_delivery(delivery_id, self._clock_now())

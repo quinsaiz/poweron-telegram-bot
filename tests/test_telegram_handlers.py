@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import unittest
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 with patch.dict(
@@ -37,6 +38,24 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def users(self) -> list[User]:
         async with self.session() as session:
             return list((await session.execute(select(User))).scalars().all())
+
+    async def user(self, chat_id: int = 123) -> User | None:
+        async with self.session() as session:
+            return await session.scalar(select(User).where(User.chat_id == chat_id))
+
+    async def seed_user(self, *, chat_id: int = 123, **values: object) -> None:
+        async with self.session() as session, session.begin():
+            session.add(User(chat_id=chat_id, **values))
+
+    @staticmethod
+    def aware(value: datetime | None) -> datetime | None:
+        if value is None or value.tzinfo is not None:
+            return value
+        return value.replace(tzinfo=UTC)
+
+    def service_for(self, group: str | None) -> SimpleNamespace:
+        resolver = SimpleNamespace(ensure_group=AsyncMock(return_value=group))
+        return SimpleNamespace(group_resolver=resolver)
 
     async def test_help_reports_configured_poll_interval(self) -> None:
         with patch.object(handlers.settings, "POWERON_POLL_INTERVAL_SECONDS", 60):
@@ -71,6 +90,89 @@ class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
         answer = self.message.answer.await_args.args[0]
         self.assertIn("тимчасово недоступна", answer)
         self.assertNotIn("3.2", answer)
+
+    async def test_new_start_registers_enabled_notifications_with_created_at(self) -> None:
+        now = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+        with (
+            patch.object(handlers, "async_session", self.session),
+            patch.object(handlers, "PowerService", return_value=self.service_for("2.2")),
+            patch.object(handlers, "utc_now", return_value=now),
+        ):
+            await handlers.cmd_start(self.message)
+
+        user = await self.user()
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        self.assertIsNone(user.notifications_disabled_reason)
+        self.assertIsNone(user.notifications_disabled_at)
+        self.assertEqual(self.aware(user.created_at), now)
+
+    async def test_repeated_start_restores_notifications_without_changing_created_at(self) -> None:
+        created_at = datetime(2024, 1, 1, 8, 0, tzinfo=UTC)
+        disabled_at = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
+        await self.seed_user(
+            notifications_enabled=False,
+            notifications_disabled_reason="telegram_forbidden",
+            notifications_disabled_at=disabled_at,
+            created_at=created_at,
+        )
+
+        with (
+            patch.object(handlers, "async_session", self.session),
+            patch.object(handlers, "PowerService", return_value=self.service_for("2.2")),
+        ):
+            await handlers.cmd_start(self.message)
+
+        users = await self.users()
+        self.assertEqual([user.chat_id for user in users], [123])
+        user = users[0]
+        self.assertTrue(user.notifications_enabled)
+        self.assertIsNone(user.notifications_disabled_reason)
+        self.assertIsNone(user.notifications_disabled_at)
+        self.assertEqual(self.aware(user.created_at), created_at)
+        self.assertIn("З поверненням!", self.message.answer.await_args.args[0])
+
+    async def test_returning_legacy_user_keeps_unknown_created_at(self) -> None:
+        await self.seed_user(
+            notifications_enabled=False,
+            notifications_disabled_reason="telegram_not_found",
+            notifications_disabled_at=datetime(2026, 11, 1, 9, 0, tzinfo=UTC),
+        )
+        async with self.session() as session, session.begin():
+            await session.execute(text("UPDATE users SET created_at = NULL WHERE chat_id = 123"))
+
+        with (
+            patch.object(handlers, "async_session", self.session),
+            patch.object(handlers, "PowerService", return_value=self.service_for("2.2")),
+        ):
+            await handlers.cmd_start(self.message)
+
+        user = await self.user()
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertIsNone(user.created_at)
+        self.assertTrue(user.notifications_enabled)
+        self.assertIsNone(user.notifications_disabled_reason)
+        self.assertIsNone(user.notifications_disabled_at)
+
+    async def test_concurrent_repeated_start_creates_a_single_user(self) -> None:
+        messages = [
+            SimpleNamespace(
+                from_user=SimpleNamespace(id=123),
+                answer=AsyncMock(),
+            )
+            for _ in range(2)
+        ]
+        with (
+            patch.object(handlers, "async_session", self.session),
+            patch.object(handlers, "PowerService", return_value=self.service_for("2.2")),
+        ):
+            await asyncio.gather(*(handlers.cmd_start(message) for message in messages))
+
+        users = await self.users()
+        self.assertEqual([user.chat_id for user in users], [123])
+        self.assertEqual(len(users), 1)
 
     async def test_today_reports_distinct_group_unavailability(self) -> None:
         ingestion = SimpleNamespace(

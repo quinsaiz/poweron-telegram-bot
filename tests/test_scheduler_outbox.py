@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 from aiogram import Bot
 from aiogram.exceptions import (
+    ClientDecodeError,
     TelegramBadRequest,
     TelegramForbiddenError,
     TelegramNetworkError,
@@ -40,6 +41,7 @@ from sqlalchemy.exc import (
     ProgrammingError,
 )
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm.session import SessionTransaction
 from sqlalchemy.pool import NullPool
 
 if TYPE_CHECKING:
@@ -238,6 +240,10 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
                 select(NotificationDelivery).order_by(NotificationDelivery.id)
             )
             return list(result.scalars().all())
+
+    async def user(self, chat_id: int = 10) -> User | None:
+        async with self.session() as session:
+            return await session.scalar(select(User).where(User.chat_id == chat_id))
 
     async def caches(self) -> list[ScheduleCache]:
         async with self.session() as session:
@@ -1599,7 +1605,9 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(delivery.last_error)
         self.assertIn("Unexpected local error", "\n".join(logs.output))
 
-    async def test_terminal_telegram_error_marks_terminal_and_removes_user(self) -> None:
+    async def test_terminal_telegram_error_disables_notifications_without_removing_user(
+        self,
+    ) -> None:
         await self.seed_delivery()
         self.send_message_mock.side_effect = TelegramForbiddenError(
             method=SendMessage(chat_id=10, text="test"),
@@ -1611,12 +1619,15 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         delivery = (await self.deliveries())[0]
         self.assertEqual(delivery.status, DeliveryStatus.TERMINAL.value)
         self.assertIsNone(delivery.next_attempt_at)
-        async with self.session() as session:
-            self.assertIsNone(
-                (await session.execute(select(User).where(User.chat_id == 10))).scalar_one_or_none()
-            )
+        self.assertIn("TelegramForbiddenError", delivery.last_error or "")
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertFalse(user.notifications_enabled)
+        self.assertEqual(user.notifications_disabled_reason, "telegram_forbidden")
+        self.assertEqual(self.aware(user.notifications_disabled_at), self.now)
 
-    async def test_telegram_not_found_is_terminal_and_removes_user(self) -> None:
+    async def test_telegram_not_found_disables_notifications_without_removing_user(self) -> None:
         await self.seed_delivery()
         self.send_message_mock.side_effect = TelegramNotFound(
             method=SendMessage(chat_id=10, text="test"),
@@ -1628,10 +1639,268 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         delivery = (await self.deliveries())[0]
         self.assertEqual(delivery.status, DeliveryStatus.TERMINAL.value)
         self.assertIsNone(delivery.next_attempt_at)
-        async with self.session() as session:
-            self.assertIsNone(
-                (await session.execute(select(User).where(User.chat_id == 10))).scalar_one_or_none()
+        self.assertIn("TelegramNotFound", delivery.last_error or "")
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertFalse(user.notifications_enabled)
+        self.assertEqual(user.notifications_disabled_reason, "telegram_not_found")
+        self.assertEqual(self.aware(user.notifications_disabled_at), self.now)
+
+    async def test_group_change_telegram_error_disables_only_failed_recipient(self) -> None:
+        await self.add_users((10, "3.2"), (20, "3.2"))
+        await self.seed_delivery(event_id=1, chat_id=10, add_user=False)
+        await self.seed_delivery(event_id=2, chat_id=20, add_user=False)
+
+        async def send(chat_id: int, *_args: object, **_kwargs: object) -> object:
+            if chat_id == 10:
+                raise TelegramForbiddenError(
+                    method=SendMessage(chat_id=chat_id, text="test"),
+                    message="bot was blocked",
+                )
+            return object()
+
+        self.send_message_mock.side_effect = send
+
+        await self.scheduler._notify_group_change("3.2", "4.1")
+
+        failed_user = await self.user(10)
+        healthy_user = await self.user(20)
+        self.assertIsNotNone(failed_user)
+        self.assertIsNotNone(healthy_user)
+        assert failed_user is not None
+        assert healthy_user is not None
+        self.assertFalse(failed_user.notifications_enabled)
+        self.assertEqual(failed_user.notifications_disabled_reason, "telegram_forbidden")
+        self.assertTrue(healthy_user.notifications_enabled)
+        self.assertIsNone(healthy_user.notifications_disabled_reason)
+
+        rows = {row.chat_id: row for row in await self.deliveries()}
+        self.assertEqual(rows[10].status, DeliveryStatus.TERMINAL.value)
+        self.assertIsNone(rows[10].next_attempt_at)
+        self.assertEqual(rows[20].status, DeliveryStatus.PENDING.value)
+
+    async def test_inactive_user_receives_no_new_delivery(self) -> None:
+        await self.add_users((10, "3.2"), (20, "3.2"))
+        async with self.session() as session, session.begin():
+            user = await session.scalar(select(User).where(User.chat_id == 20))
+            assert user is not None
+            user.notifications_enabled = False
+        self.fetch_schedule_mock.return_value = self.response(self.event(1))
+
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+
+        self.assertEqual([delivery.chat_id for delivery in await self.deliveries()], [10])
+
+    async def test_stale_user_snapshot_cannot_create_delivery_after_disable(self) -> None:
+        await self.add_users((10, "3.2"), (20, "3.2"))
+        stale_users = await self.scheduler._load_users()
+        self.assertEqual({user.chat_id for user in stale_users}, {10, 20})
+        prepared = self.prepared_event("race-event")
+
+        async with self.session() as session, session.begin():
+            user = await session.scalar(select(User).where(User.chat_id == 10))
+            assert user is not None
+            user.notifications_enabled = False
+            user.notifications_disabled_reason = "telegram_forbidden"
+
+        result = await self.scheduler._persist_event(
+            prepared,
+            stale_users,
+            self.now,
+            21005,
+            "3.2",
+        )
+
+        self.assertIs(result, EventPersistenceResult.CREATED)
+        self.assertEqual([event.event_id for event in await self.events()], ["race-event"])
+        self.assertEqual([delivery.chat_id for delivery in await self.deliveries()], [20])
+
+    async def test_stale_delivery_terminal_failure_does_not_disable_user(self) -> None:
+        await self.seed_delivery()
+        attempt = await self.scheduler._load_due_delivery(1, self.now)
+        self.assertIsNotNone(attempt)
+        assert attempt is not None
+        async with self.session() as session, session.begin():
+            await session.execute(
+                delete(NotificationDelivery).where(NotificationDelivery.id == attempt.id)
             )
+            session.add(
+                NotificationDelivery(
+                    event_id=attempt.event_id,
+                    chat_id=attempt.chat_id,
+                    recipient_group="3.2",
+                    event_date=self.event_date.isoformat(),
+                    message="replacement",
+                    status=DeliveryStatus.PENDING.value,
+                    attempt_count=0,
+                    next_attempt_at=None,
+                    created_at=self.now,
+                    updated_at=self.now,
+                    sent_at=None,
+                    last_error=None,
+                )
+            )
+
+        await self.scheduler._record_terminal_failure(
+            attempt,
+            TelegramForbiddenError(
+                method=SendMessage(chat_id=attempt.chat_id, text="test"),
+                message="bot was blocked",
+            ),
+            self.now,
+        )
+
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        self.assertIsNone(user.notifications_disabled_reason)
+        replacement = (await self.deliveries())[0]
+        self.assertEqual(replacement.message, "replacement")
+        self.assertEqual(replacement.status, DeliveryStatus.PENDING.value)
+
+    async def test_retry_after_does_not_disable_user(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = TelegramRetryAfter(
+            method=SendMessage(chat_id=10, text="test"),
+            message="rate limited",
+            retry_after=37,
+        )
+
+        await self.scheduler.process_due_deliveries()
+
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.PENDING.value)
+        self.assertEqual(delivery.attempt_count, 0)
+
+    async def test_transient_telegram_api_error_does_not_disable_user(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = self.telegram_network_error("temporary")
+
+        await self.scheduler.process_due_deliveries()
+
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.PENDING.value)
+        self.assertEqual(delivery.attempt_count, 1)
+
+    async def test_client_decode_error_does_not_disable_user(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = ClientDecodeError(
+            "decode failed",
+            ValueError("bad payload"),
+            {"unexpected": "data"},
+        )
+
+        await self.scheduler.process_due_deliveries()
+
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.PENDING.value)
+        self.assertEqual(delivery.attempt_count, 1)
+
+    async def test_terminal_failure_for_one_user_does_not_block_other_user(self) -> None:
+        await self.seed_delivery(event_id=1, chat_id=10)
+        await self.seed_delivery(event_id=2, chat_id=20)
+
+        async def send(chat_id: int, *_args: object, **_kwargs: object) -> object:
+            if chat_id == 10:
+                raise TelegramForbiddenError(
+                    method=SendMessage(chat_id=chat_id, text="test"),
+                    message="bot was blocked",
+                )
+            return object()
+
+        self.send_message_mock.side_effect = send
+
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 1)
+
+        rows = {row.chat_id: row for row in await self.deliveries()}
+        self.assertEqual(rows[10].status, DeliveryStatus.TERMINAL.value)
+        self.assertEqual(rows[20].status, DeliveryStatus.SENT.value)
+
+    async def test_terminal_failure_terminates_all_pending_deliveries_for_the_chat(self) -> None:
+        await self.seed_delivery(event_id=1, chat_id=10)
+        await self.seed_delivery(event_id=2, chat_id=10, add_user=False)
+        self.send_message_mock.side_effect = TelegramForbiddenError(
+            method=SendMessage(chat_id=10, text="test"),
+            message="bot was blocked",
+        )
+
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+
+        deliveries = await self.deliveries()
+        self.assertEqual(
+            {delivery.status for delivery in deliveries}, {DeliveryStatus.TERMINAL.value}
+        )
+        self.assertTrue(all(delivery.next_attempt_at is None for delivery in deliveries))
+        self.assertTrue(all(delivery.last_error for delivery in deliveries))
+
+        self.send_message_mock.reset_mock()
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+        self.send_message_mock.assert_not_awaited()
+
+    async def test_disable_notifications_preserves_sent_and_exhausted_deliveries(self) -> None:
+        await self.seed_delivery(event_id=1, chat_id=10)
+        await self.seed_delivery(
+            event_id=2,
+            chat_id=10,
+            add_user=False,
+            status=DeliveryStatus.SENT.value,
+        )
+        await self.seed_delivery(
+            event_id=3,
+            chat_id=10,
+            add_user=False,
+            status=DeliveryStatus.EXHAUSTED.value,
+        )
+        self.send_message_mock.side_effect = TelegramForbiddenError(
+            method=SendMessage(chat_id=10, text="test"),
+            message="bot was blocked",
+        )
+
+        await self.scheduler.process_due_deliveries()
+
+        rows = {delivery.event_id: delivery for delivery in await self.deliveries()}
+        self.assertEqual(rows["1"].status, DeliveryStatus.TERMINAL.value)
+        self.assertEqual(rows["2"].status, DeliveryStatus.SENT.value)
+        self.assertEqual(rows["3"].status, DeliveryStatus.EXHAUSTED.value)
+
+    async def test_terminal_failure_transaction_rolls_back_user_and_deliveries(self) -> None:
+        await self.seed_delivery()
+        self.send_message_mock.side_effect = TelegramForbiddenError(
+            method=SendMessage(chat_id=10, text="test"),
+            message="bot was blocked",
+        )
+
+        def fail_commit(_transaction: SessionTransaction) -> None:
+            raise OperationalError("COMMIT", {}, Exception("simulated"))
+
+        with (
+            patch.object(SessionTransaction, "commit", fail_commit),
+            self.assertLogs("src.poweron.scheduler", level="ERROR"),
+        ):
+            self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.PENDING.value)
+        self.assertEqual(delivery.attempt_count, 0)
+        user = await self.user(10)
+        self.assertIsNotNone(user)
+        assert user is not None
+        self.assertTrue(user.notifications_enabled)
+        self.assertIsNone(user.notifications_disabled_reason)
 
     async def test_arbitrary_bad_request_is_recoverable_not_terminal(self) -> None:
         await self.seed_delivery()
@@ -2054,6 +2323,40 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
         self.send_message_mock.assert_not_awaited()
+
+    async def test_pending_delivery_for_disabled_user_is_not_sent_and_becomes_terminal(
+        self,
+    ) -> None:
+        await self.seed_delivery()
+        async with self.session() as session, session.begin():
+            user = await session.scalar(select(User).where(User.chat_id == 10))
+            assert user is not None
+            user.notifications_enabled = False
+            user.notifications_disabled_reason = "telegram_forbidden"
+
+        self.assertIsNone(await self.scheduler._load_due_delivery(1, self.now))
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+        self.send_message_mock.assert_not_awaited()
+
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.TERMINAL.value)
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertEqual(delivery.last_error, "notifications_disabled")
+
+    async def test_pending_delivery_for_missing_user_is_not_sent_and_becomes_terminal(
+        self,
+    ) -> None:
+        await self.seed_delivery(add_user=False)
+        self.assertIsNone(await self.user(10))
+
+        self.assertIsNone(await self.scheduler._load_due_delivery(1, self.now))
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+        self.send_message_mock.assert_not_awaited()
+
+        delivery = (await self.deliveries())[0]
+        self.assertEqual(delivery.status, DeliveryStatus.TERMINAL.value)
+        self.assertIsNone(delivery.next_attempt_at)
+        self.assertEqual(delivery.last_error, "notifications_disabled")
 
     async def test_crash_after_telegram_success_before_commit_can_duplicate(self) -> None:
         await self.seed_delivery()
