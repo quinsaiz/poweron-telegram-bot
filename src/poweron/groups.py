@@ -187,7 +187,7 @@ class PowerOnGroupResolver:
             state.last_successful_refresh_at = refreshed_at
 
         if old_group is not None and old_group != group:
-            logger.info("poweron group changed from %s to %s", old_group, group)
+            logger.debug("poweron group changed from %s to %s", old_group, group)
             self._pending_group_change = (old_group, group)
         return group
 

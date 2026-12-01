@@ -194,7 +194,7 @@ class ScheduleScheduler:
             last_error=_sanitize_error(error),
             completed_at=disabled_at,
         )
-        logger.info(
+        logger.debug(
             "Disabled notifications for reason=%s; terminated %d pending deliveries",
             reason,
             terminated,
@@ -210,7 +210,7 @@ class ScheduleScheduler:
                     )
                 )
                 await session.execute(delete(ScheduleCache).where(ScheduleCache.group == old_group))
-            logger.info("Cleared stale group data for old group=%s city_id=%s", old_group, city_id)
+            logger.debug("Cleared stale group data for old group=%s city_id=%s", old_group, city_id)
         except EXPECTED_PERSISTENCE_EXCEPTIONS:
             logger.exception("Could not clear stale group data for old group=%s", old_group)
 
@@ -270,7 +270,7 @@ class ScheduleScheduler:
                 old_group = self._last_known_group
             self._last_known_group = group
             if old_group is not None:
-                logger.info(
+                logger.debug(
                     "Group changed from %s to %s — clearing stale data and notifying users",
                     old_group,
                     group,
@@ -331,7 +331,7 @@ class ScheduleScheduler:
                     completed_at=now,
                 )
                 await session.commit()
-                logger.info(
+                logger.debug(
                     "Skipping delivery id=%s for chat_id=%s with notifications disabled; "
                     "terminated %d pending deliveries",
                     delivery.id,

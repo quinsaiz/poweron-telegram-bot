@@ -867,7 +867,7 @@ class ScheduleIngestionService:
                 group=group,
             ) as session:
                 if session is None:
-                    logger.info(
+                    logger.debug(
                         "Skipping stale schedule event id=%s for group=%s",
                         usable.event_id,
                         group,
@@ -982,7 +982,7 @@ class ScheduleIngestionService:
                     group=expected_group,
                 ) as session:
                     if session is None:
-                        logger.info(
+                        logger.debug(
                             "Skipping stale schedule cache for %s, group=%s",
                             date_graph,
                             group,
