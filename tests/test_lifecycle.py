@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import inspect
 import os
@@ -328,6 +330,24 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
 
         assert self.dispatcher.polling_task is not None
         self.assertTrue(self.dispatcher.polling_task.done())
+
+    async def test_unexpected_polling_failure_is_reported_after_cleanup(self) -> None:
+        async def failed_polling(_bot: Bot, **options: object) -> None:
+            self.dispatcher.options = options
+            self.dispatcher.polling_task = asyncio.current_task()
+            self.dispatcher.started.set()
+            raise ValueError("polling failed")
+
+        self.patches.enter_context(patch.object(self.dispatcher, "start_polling", failed_polling))
+
+        with self.assertRaises(ExceptionGroup) as caught:
+            async with main.lifespan(main.app):
+                await self.dispatcher.started.wait()
+                await asyncio.sleep(0)
+
+        self.assertTrue(any(isinstance(error, ValueError) for error in caught.exception.exceptions))
+        self.session.close.assert_awaited_once_with()
+        self.engine.dispose.assert_awaited_once_with()
 
     async def test_unexpected_scheduler_failure_is_reported_after_cleanup(self) -> None:
         async def failed_monitor(

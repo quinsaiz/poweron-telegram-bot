@@ -30,8 +30,6 @@ from src.poweron.groups import SourceIdentityError
 from src.poweron.ingestion import (
     EXPECTED_PERSISTENCE_EXCEPTIONS,
     DeliveryStatus,
-    EventPersistenceResult,
-    PreparedEvent,
     ScheduleIngestionService,
     sanitize_error,
 )
@@ -39,14 +37,11 @@ from src.poweron.service import PowerService
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
-    from datetime import date
     from typing import Any
 
     from sqlalchemy import CursorResult, Result
     from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
     from sqlalchemy.sql.elements import ColumnElement
-
-    from src.poweron.schemas import ScheduleMember
 
 logger = setup_logger(__name__, settings.LOG_LEVEL)
 
@@ -296,48 +291,6 @@ class ScheduleScheduler:
                 )
                 return 0
             return len(result.persisted_event_ids)
-
-    def _prepare_event(
-        self,
-        event: ScheduleMember,
-        group: str,
-        relevant_dates: frozenset[date],
-        discovered_at: datetime,
-    ) -> PreparedEvent | None:
-        return self.ingestion.prepare_event(event, group, relevant_dates, discovered_at)
-
-    async def _persist_event(
-        self,
-        prepared: PreparedEvent,
-        users: list[User],
-        discovered_at: datetime,
-        city_id: int,
-        group: str,
-    ) -> EventPersistenceResult:
-        return await self.ingestion.persist_event(
-            prepared,
-            users,
-            discovered_at,
-            city_id,
-            group,
-        )
-
-    async def _refresh_cache(
-        self,
-        accepted: list[PreparedEvent],
-        discovered_at: datetime,
-        city_id: int,
-        expected_group: str,
-        *,
-        blocked_date_groups: frozenset[tuple[date, str]] = frozenset(),
-    ) -> None:
-        await self.ingestion.refresh_cache(
-            accepted,
-            discovered_at,
-            city_id,
-            expected_group,
-            blocked_date_groups=blocked_date_groups,
-        )
 
     async def _due_delivery_ids(self, now: datetime) -> list[int]:
         now = _as_utc(now)

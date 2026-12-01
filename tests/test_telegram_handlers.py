@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import os
+import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.pool import NullPool
 
 with patch.dict(
     os.environ,
@@ -18,6 +21,7 @@ with patch.dict(
         "POWERON_API_URL": "https://api-poweron.toe.com.ua/api",
     },
 ):
+    from src.database.engine import configure_sqlite_foreign_keys
     from src.database.models import Base, User
     from src.poweron.service import GROUP_UNAVAILABLE_MESSAGE
     from src.telegram import handlers
@@ -25,7 +29,14 @@ with patch.dict(
 
 class TelegramHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        path = Path(self.temp_dir.name) / "handlers.db"
+        self.engine = create_async_engine(
+            f"sqlite+aiosqlite:///{path}",
+            poolclass=NullPool,
+        )
+        configure_sqlite_foreign_keys(self.engine)
         async with self.engine.begin() as connection:
             await connection.run_sync(Base.metadata.create_all)
         self.addAsyncCleanup(self.engine.dispose)

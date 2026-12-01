@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -780,13 +781,22 @@ class CacheWriteTests(unittest.IsolatedAsyncioTestCase):
         async with self.session() as session:
             return list((await session.execute(select(ScheduleCache))).scalars().all())
 
+    async def save(self, date_str: str, group: str, times: dict[str, str]) -> None:
+        async with self.session() as session, session.begin():
+            await service_module.PowerService.upsert_schedule_cache(
+                session,
+                date_str,
+                group,
+                times,
+                datetime.now(UTC),
+            )
+
     async def test_two_groups_coexist_and_updates_are_isolated(self) -> None:
-        save = service_module.PowerService.save_schedule_to_cache
-        await save("2024-01-15", "3.2", {"00:00": "0"})
-        await save("2024-01-15", "4.1", {"00:00": "1"})
+        await self.save("2024-01-15", "3.2", {"00:00": "0"})
+        await self.save("2024-01-15", "4.1", {"00:00": "1"})
         ids = {row.group: row.id for row in await self.rows()}
 
-        await save("2024-01-15", "3.2", {"00:00": "10"})
+        await self.save("2024-01-15", "3.2", {"00:00": "10"})
 
         rows = await self.rows()
         self.assertEqual(len(rows), 2)
@@ -797,10 +807,8 @@ class CacheWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({row.group: row.id for row in rows}, ids)
 
     async def test_concurrent_same_key_upserts_do_not_raise(self) -> None:
-        save = service_module.PowerService.save_schedule_to_cache
-
         await asyncio.gather(
-            *(save("2024-01-15", "3.2", {"00:00": str(index % 2)}) for index in range(8))
+            *(self.save("2024-01-15", "3.2", {"00:00": str(index % 2)}) for index in range(8))
         )
 
         rows = await self.rows()

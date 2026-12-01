@@ -14,13 +14,10 @@ import httpx
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.orm.exc import StaleDataError
 
 from src.config import settings
 from src.database.engine import async_session
 from src.database.models import ScheduleCache
-from src.database.source_state import source_authority_transaction
 from src.domain_time import KYIV_TZ, as_kyiv, kyiv_now, utc_now
 from src.logger import setup_logger
 from src.poweron.groups import PowerOnGroupResolver, group_resolver
@@ -58,17 +55,6 @@ class UsableScheduleEvent:
     event_date: calendar_date
     group_times: dict[str, dict[str, str]]
     snapshot_hash: str
-
-
-@dataclass(frozen=True)
-class CacheRefreshResult:
-    fetch: ScheduleFetchResult
-    usable_events: tuple[UsableScheduleEvent, ...]
-    cached_dates: tuple[str, ...]
-
-    @property
-    def has_usable_event(self) -> bool:
-        return bool(self.usable_events)
 
 
 class PowerService:
@@ -171,51 +157,6 @@ class PowerService:
             },
         )
         await session.execute(statement)
-
-    @classmethod
-    async def save_schedule_to_cache(
-        cls,
-        date_str: str,
-        group: str,
-        times_dict: dict[str, str],
-    ) -> None:
-        async with async_session() as session:
-            try:
-                await cls.upsert_schedule_cache(
-                    session,
-                    date_str,
-                    group,
-                    times_dict,
-                    utc_now(),
-                )
-                await session.commit()
-            except DBAPIError, StaleDataError:
-                await session.rollback()
-                raise
-
-            logger.debug("Cache saved for %s, group %s", date_str, group)
-
-    @classmethod
-    async def save_authoritative_schedule_to_cache(
-        cls,
-        date_str: str,
-        group: str,
-        times_dict: dict[str, str],
-        *,
-        city_id: int,
-    ) -> bool:
-        async with source_authority_transaction(
-            async_session,
-            city_id=city_id,
-            group=group,
-        ) as session:
-            if session is None:
-                logger.info("Skipping stale schedule cache for %s, group=%s", date_str, group)
-                return False
-            await cls.upsert_schedule_cache(session, date_str, group, times_dict, utc_now())
-
-        logger.debug("Cache saved for %s, group %s", date_str, group)
-        return True
 
     @staticmethod
     def valid_times(times: dict[str, str]) -> bool:
@@ -369,106 +310,3 @@ class PowerService:
 
         schedule = ScheduleResponse.model_validate(response.json())
         return ScheduleFetchResult(schedule, relevant_dates)
-
-    async def refresh_schedule(
-        self,
-        group: str,
-        date: datetime | None = None,
-    ) -> CacheRefreshResult:
-        city_id = settings.POWERON_CITY_ID
-        fetch = await self.fetch_schedule(group, date)
-        if fetch.response is None or not fetch.response.events:
-            return CacheRefreshResult(fetch, (), ())
-
-        usable_events = tuple(
-            usable
-            for event in fetch.response.events
-            if (usable := self.usable_event(event, {group}, fetch.relevant_dates)) is not None
-        )
-        candidates: dict[str, list[dict[str, str]]] = {}
-        for usable in usable_events:
-            candidates.setdefault(usable.event_date.isoformat(), []).append(
-                usable.group_times[group]
-            )
-
-        cached_dates: list[str] = []
-        for date_graph, schedules in candidates.items():
-            first_schedule = schedules[0]
-            if any(schedule != first_schedule for schedule in schedules[1:]):
-                logger.warning(
-                    "Ambiguous upstream schedules for %s, group %s; cache unchanged",
-                    date_graph,
-                    group,
-                )
-                continue
-            saved = await self.save_authoritative_schedule_to_cache(
-                date_graph,
-                group,
-                first_schedule,
-                city_id=city_id,
-            )
-            if not saved:
-                break
-            cached_dates.append(date_graph)
-
-        return CacheRefreshResult(fetch, usable_events, tuple(cached_dates))
-
-    async def get_schedule(
-        self,
-        group: str,
-        date: datetime | None = None,
-    ) -> ScheduleResponse | None:
-        refresh = await self.refresh_schedule(group, date)
-        if not refresh.has_usable_event:
-            return None
-        return refresh.fetch.response
-
-    async def get_formatted_schedule(self, chat_id: int, date: datetime) -> tuple[str, bool]:
-        del chat_id
-        date_str = date.strftime("%Y-%m-%d")
-        date_display = format_date_ua(date)
-        user_group = await self.group_resolver.ensure_group()
-        if user_group is None:
-            return GROUP_UNAVAILABLE_MESSAGE, False
-
-        cached_times, updated_at = await self.get_schedule_from_cache(date_str, user_group)
-
-        if cached_times is None:
-            started_at = perf_counter()
-
-            try:
-                await self.get_schedule(group=user_group, date=date)
-            except (
-                httpx.HTTPError,
-                json.JSONDecodeError,
-                ValidationError,
-                DBAPIError,
-                StaleDataError,
-            ) as exc:
-                logger.warning(f"Could not refresh schedule for {date_str}: {exc}")
-
-            logger.debug(
-                "Schedule refresh completed: date=%s duration=%.3fs",
-                date_str,
-                perf_counter() - started_at,
-            )
-
-            cached_times, updated_at = await self.get_schedule_from_cache(date_str, user_group)
-            if cached_times is None:
-                cached_times, updated_at = await self.get_schedule_from_cache(
-                    date_str, user_group, allow_stale=True
-                )
-
-        if cached_times is None or updated_at is None:
-            return f"❌ **Графіка на {date_display} ще немає**", False
-
-        return (
-            self.render_schedule_caption(
-                cached_times,
-                user_group,
-                date.date(),
-                updated_at,
-                now=self.clock(),
-            ),
-            True,
-        )

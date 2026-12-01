@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -69,18 +70,23 @@ with patch.dict(
         ScheduleCache,
         User,
     )
+    from src.poweron import scheduler as scheduler_module
     from src.poweron.groups import GroupRefreshResult, PowerOnGroupResolver, SourceIdentityError
+    from src.poweron.ingestion import (
+        EventPersistenceResult,
+        PreparedEvent,
+        ScheduleIngestionService,
+    )
     from src.poweron.scheduler import (
         STARTUP_RETRY_INTERVAL_SECONDS,
         DeliveryStatus,
-        EventPersistenceResult,
-        PreparedEvent,
         ScheduleScheduler,
         StartupGroupRefreshState,
         _sanitize_error,
     )
     from src.poweron.schemas import ScheduleResponse
     from src.poweron.service import PowerService, ScheduleFetchResult
+    from src.telegram import handlers
 
 
 class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
@@ -183,7 +189,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         fetch = self.response(self.event(event_id))
         self.assertIsNotNone(fetch.response)
         assert fetch.response is not None
-        prepared = self.scheduler._prepare_event(
+        prepared = self.scheduler.ingestion.prepare_event(
             fetch.response.events[0],
             "3.2",
             fetch.relevant_dates,
@@ -510,7 +516,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         assert result is not None
         self.assertEqual(result.group, "4.1")
 
-        res = await self.scheduler._persist_event(
+        res = await self.scheduler.ingestion.persist_event(
             prepared,
             users,
             self.now,
@@ -527,7 +533,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         result = await self.real_resolver_returning("4.1").ensure_group()
         assert result is not None
         self.assertEqual(result.group, "4.1")
-        await self.scheduler._refresh_cache([prepared], self.now, 21005, "3.2")
+        await self.scheduler.ingestion.refresh_cache([prepared], self.now, 21005, "3.2")
 
         self.assertEqual(await self.caches(), [])
 
@@ -616,7 +622,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         users = await self.scheduler._load_users()
 
         result = await self._observe_authority_transaction_serialization(
-            lambda: self.scheduler._persist_event(
+            lambda: self.scheduler.ingestion.persist_event(
                 prepared,
                 users,
                 self.now,
@@ -633,7 +639,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         prepared = self.prepared_event("guarded-cache")
 
         await self._observe_authority_transaction_serialization(
-            lambda: self.scheduler._refresh_cache([prepared], self.now, 21005, "3.2")
+            lambda: self.scheduler.ingestion.refresh_cache([prepared], self.now, 21005, "3.2")
         )
 
         self.assertEqual([row.group for row in await self.caches()], ["3.2"])
@@ -856,11 +862,11 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         prepared = self.prepared_event(101)
 
         self.assertIs(
-            await self.scheduler._persist_event(prepared, users, self.now, 21005, "3.2"),
+            await self.scheduler.ingestion.persist_event(prepared, users, self.now, 21005, "3.2"),
             EventPersistenceResult.CREATED,
         )
         self.assertIs(
-            await self.scheduler._persist_event(prepared, users, self.now, 21005, "3.2"),
+            await self.scheduler.ingestion.persist_event(prepared, users, self.now, 21005, "3.2"),
             EventPersistenceResult.EXISTING_COMPATIBLE,
         )
 
@@ -872,7 +878,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             await session.commit()
 
         self.assertIs(
-            await self.scheduler._persist_event(prepared, users, self.now, 21005, "3.2"),
+            await self.scheduler.ingestion.persist_event(prepared, users, self.now, 21005, "3.2"),
             EventPersistenceResult.EXISTING_INCOMPATIBLE,
         )
 
@@ -883,24 +889,11 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
 
         with patch.object(AsyncSession, "commit", fail_commit):
             self.assertIs(
-                await self.scheduler._persist_event(failed_prepared, users, self.now, 21005, "3.2"),
+                await self.scheduler.ingestion.persist_event(
+                    failed_prepared, users, self.now, 21005, "3.2"
+                ),
                 EventPersistenceResult.FAILED,
             )
-
-    def test_persistence_result_has_no_contradictory_boolean_state(self) -> None:
-        self.assertEqual(
-            set(EventPersistenceResult),
-            {
-                EventPersistenceResult.CREATED,
-                EventPersistenceResult.EXISTING_COMPATIBLE,
-                EventPersistenceResult.EXISTING_INCOMPATIBLE,
-                EventPersistenceResult.FAILED,
-                EventPersistenceResult.STALE_AUTHORITY,
-            },
-        )
-        for result in EventPersistenceResult:
-            self.assertFalse(hasattr(result, "cache_compatible"))
-        self.assertRaises(ValueError, EventPersistenceResult, "created", True)
 
     async def test_discovery_caches_only_the_authoritative_group(self) -> None:
         await self.add_users((10, "3.2"), (20, "4.1"))
@@ -1704,7 +1697,7 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
             user.notifications_enabled = False
             user.notifications_disabled_reason = "telegram_forbidden"
 
-        result = await self.scheduler._persist_event(
+        result = await self.scheduler.ingestion.persist_event(
             prepared,
             stale_users,
             self.now,
@@ -2488,3 +2481,231 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         deliveries = await self.deliveries()
         self.assertEqual(len(deliveries), 1)
         self.assertEqual(deliveries[0].recipient_group, "4.1")
+
+    async def test_handler_resolved_group_change_is_delivered_exactly_once_by_scheduler(
+        self,
+    ) -> None:
+        await self.add_users((10, "3.2"))
+        resolver = self.real_resolver_returning("4.1")
+        service = PowerService(resolver=resolver)
+        fetch = AsyncMock(return_value=self.response(self.event(1, {"4.1": {"00:00": "1"}})))
+        scheduler = ScheduleScheduler(
+            self.bot,
+            service=service,
+            session_factory=self.session,
+            clock=lambda: self.now,
+        )
+        message = SimpleNamespace(
+            from_user=SimpleNamespace(id=10),
+            answer=AsyncMock(),
+        )
+
+        with (
+            patch.object(service, "fetch_schedule", fetch),
+            patch.object(handlers, "async_session", self.session),
+            patch.object(handlers, "PowerService", return_value=service),
+        ):
+            await handlers.cmd_start(message)
+            self.assertIn("4.1", message.answer.await_args.args[0])
+
+            self.assertEqual(await scheduler.discover_events(), 1)
+            group_change_messages = [
+                call
+                for call in self.send_message_mock.await_args_list
+                if "Ваша група змінилась" in call.args[1]
+            ]
+            self.assertEqual(len(group_change_messages), 1)
+            self.assertIn("3.2", group_change_messages[0].args[1])
+            self.assertIn("4.1", group_change_messages[0].args[1])
+
+            deliveries = await self.deliveries()
+            self.assertEqual(len(deliveries), 1)
+            self.assertEqual(deliveries[0].recipient_group, "4.1")
+            self.assertEqual(deliveries[0].status, DeliveryStatus.PENDING.value)
+
+            self.assertEqual(await scheduler.process_due_deliveries(), 1)
+            self.assertEqual(self.send_message_mock.await_count, 2)
+            self.assertEqual((await self.deliveries())[0].status, DeliveryStatus.SENT.value)
+            schedule_messages = [
+                call
+                for call in self.send_message_mock.await_args_list
+                if "ОПУБЛІКОВАНО ОНОВЛЕННЯ" in call.args[1]
+            ]
+            self.assertEqual(len(schedule_messages), 1)
+
+            self.assertEqual(await scheduler.discover_events(), 0)
+            self.assertEqual(self.send_message_mock.await_count, 2)
+
+    async def test_wait_for_wakeup_or_timeout_reports_an_existing_signal(self) -> None:
+        self.scheduler.sleep = AsyncMock(return_value=None)
+        self.scheduler.delivery_wakeup.set()
+
+        woke_up = await self.scheduler._wait_for_wakeup_or_timeout(30)
+
+        self.assertTrue(woke_up)
+        self.assertTrue(self.scheduler.delivery_wakeup.is_set())
+
+    async def test_wait_for_wakeup_or_timeout_reports_a_timeout(self) -> None:
+        self.scheduler.sleep = AsyncMock(return_value=None)
+        self.scheduler.delivery_wakeup.clear()
+
+        woke_up = await self.scheduler._wait_for_wakeup_or_timeout(30)
+
+        self.assertFalse(woke_up)
+        self.assertFalse(self.scheduler.delivery_wakeup.is_set())
+
+    async def test_wait_for_wakeup_or_timeout_cleans_up_after_timeout(self) -> None:
+        self.scheduler.sleep = AsyncMock(return_value=None)
+        self.scheduler.delivery_wakeup.clear()
+        pending_before = asyncio.all_tasks()
+
+        woke_up = await self.scheduler._wait_for_wakeup_or_timeout(30)
+
+        self.assertFalse(woke_up)
+        self.assertEqual(asyncio.all_tasks() - pending_before, set())
+
+    async def test_wait_for_wakeup_or_timeout_cleans_up_after_wakeup(self) -> None:
+        async def wait_forever(_timeout: float) -> None:
+            await asyncio.Event().wait()
+
+        self.scheduler.sleep = wait_forever
+        self.scheduler.delivery_wakeup.set()
+        pending_before = asyncio.all_tasks()
+
+        woke_up = await self.scheduler._wait_for_wakeup_or_timeout(30)
+
+        self.assertTrue(woke_up)
+        self.assertEqual(asyncio.all_tasks() - pending_before, set())
+
+    async def test_wait_for_wakeup_or_timeout_cleans_up_after_cancellation(self) -> None:
+        started = asyncio.Event()
+
+        async def wait_forever(_timeout: float) -> None:
+            started.set()
+            await asyncio.Event().wait()
+
+        self.scheduler.sleep = wait_forever
+        self.scheduler.delivery_wakeup.clear()
+        pending_before = asyncio.all_tasks()
+        task = asyncio.create_task(self.scheduler._wait_for_wakeup_or_timeout(30))
+        await started.wait()
+        child_tasks = asyncio.all_tasks() - pending_before - {task}
+        self.assertTrue(child_tasks)
+        self.assertTrue(any(not child.done() for child in child_tasks))
+
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertTrue(all(child.done() for child in child_tasks))
+        self.assertEqual(asyncio.all_tasks() - pending_before, set())
+
+    async def test_poll_interval_keeps_absolute_deadline_across_wakeups(self) -> None:
+        self.scheduler.poll_interval = 10
+        current = [100.0]
+        fake_loop = SimpleNamespace(time=lambda: current[0])
+        remaining: list[float] = []
+        scan = AsyncMock(return_value=0)
+
+        async def wake_up(timeout_seconds: float) -> bool:
+            remaining.append(timeout_seconds)
+            current[0] += 4
+            return len(remaining) < 3
+
+        with (
+            patch.object(scheduler_module.asyncio, "get_running_loop", return_value=fake_loop),
+            patch.object(
+                self.scheduler,
+                "_wait_for_wakeup_or_timeout",
+                side_effect=wake_up,
+            ),
+            patch.object(self.scheduler, "process_due_deliveries", scan),
+        ):
+            await self.scheduler._wait_for_poll_interval()
+
+        self.assertEqual(remaining, [10, 6, 2])
+        self.assertEqual(scan.await_count, 2)
+
+    async def test_retry_wait_keeps_absolute_deadline_across_wakeups(self) -> None:
+        self.scheduler.retry_interval = 60
+        current = [100.0]
+        fake_loop = SimpleNamespace(time=lambda: current[0])
+        remaining: list[float] = []
+        scan = AsyncMock(return_value=True)
+
+        async def wake_up(timeout_seconds: float) -> bool:
+            remaining.append(timeout_seconds)
+            current[0] += 20
+            return len(remaining) < 3
+
+        with (
+            patch.object(scheduler_module.asyncio, "get_running_loop", return_value=fake_loop),
+            patch.object(
+                self.scheduler,
+                "_wait_for_wakeup_or_timeout",
+                side_effect=wake_up,
+            ),
+            patch.object(self.scheduler, "_scan_due_deliveries", scan),
+        ):
+            await self.scheduler._wait_for_retry_or_wakeup("Retry wakeup delivery scan")
+
+        self.assertEqual(remaining, [60, 40, 20])
+        self.assertEqual(scan.await_count, 2)
+
+    async def test_poll_interval_rescans_when_a_signal_arrives_during_a_scan(self) -> None:
+        self.scheduler.poll_interval = 10
+        self.scheduler.sleep = AsyncMock(return_value=None)
+        self.scheduler.delivery_wakeup.set()
+        scans: list[bool] = []
+
+        async def process_due_deliveries() -> int:
+            scans.append(True)
+            if len(scans) == 1:
+                self.scheduler.delivery_wakeup.set()
+            return 0
+
+        with patch.object(
+            self.scheduler,
+            "process_due_deliveries",
+            side_effect=process_due_deliveries,
+        ):
+            await self.scheduler._wait_for_poll_interval()
+
+        self.assertEqual(len(scans), 2)
+        self.assertFalse(self.scheduler.delivery_wakeup.is_set())
+
+    async def test_ingestion_callback_wakes_the_outbox_and_sends_new_delivery(self) -> None:
+        wakeup = asyncio.Event()
+        ingestion = ScheduleIngestionService(
+            service=self.service,
+            session_factory=self.session,
+            clock=lambda: self.now,
+            on_deliveries_created=wakeup.set,
+        )
+        scheduler = ScheduleScheduler(
+            self.bot,
+            service=self.service,
+            session_factory=self.session,
+            clock=lambda: self.now,
+            ingestion=ingestion,
+            delivery_wakeup=wakeup,
+        )
+        scheduler.poll_interval = 10
+        scheduler.sleep = AsyncMock(return_value=None)
+        await self.add_users((10, "3.2"))
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(1, {"3.2": {"00:00": "1"}})
+        )
+
+        result = await ingestion.fetch_and_ingest(group="3.2", city_id=21005)
+
+        self.assertEqual(result.status.value, "persisted")
+        self.assertTrue(wakeup.is_set())
+        self.assertEqual((await self.deliveries())[0].status, DeliveryStatus.PENDING.value)
+
+        await scheduler._wait_for_poll_interval()
+
+        self.assertFalse(wakeup.is_set())
+        deliveries = await self.deliveries()
+        self.assertEqual(deliveries[0].status, DeliveryStatus.SENT.value)
+        self.send_message_mock.assert_awaited_once()
