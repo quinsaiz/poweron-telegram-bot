@@ -25,7 +25,7 @@ if TYPE_CHECKING:
 logger = setup_logger(__name__, settings.LOG_LEVEL)
 
 SOURCE_STATE_ID = 1
-SUCCESS_TTL = timedelta(hours=1)
+SUCCESS_TTL = timedelta(minutes=5)
 FAILURE_RETRY_DELAY = timedelta(minutes=10)
 GROUP_REQUEST_TIMEOUT_SECONDS = 10.0
 

@@ -27,8 +27,13 @@ from poweron_live_fixtures import (
     LIVE_EVENT_DATE,
     LIVE_EVENT_ID,
     LIVE_GROUP,
+    LIVE_SUBGROUP,
+    LIVE_SUBGROUP_DATE_GRAPH,
+    LIVE_SUBGROUP_EVENT_DATE,
+    LIVE_SUBGROUP_EVENT_ID,
     live_collection,
     live_half_hour_times,
+    live_subgroup_collection,
 )
 from pydantic import ValidationError
 from sqlalchemy import delete, select
@@ -2456,6 +2461,70 @@ class SchedulerOutboxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(caches), 1)
         self.assertEqual(caches[0].group, "4.1")
         self.assertEqual(json.loads(caches[0].times_json), {"00:00": "1"})
+
+    async def test_main_to_subgroup_transition_replaces_deliveries_without_duplicates(
+        self,
+    ) -> None:
+        await self.add_users((10, "4.2"))
+        self.fetch_schedule_mock.return_value = self.response(
+            self.event(
+                LIVE_SUBGROUP_EVENT_ID,
+                {"4.2": {"00:00": "0"}},
+                date_graph=LIVE_SUBGROUP_DATE_GRAPH,
+            ),
+            dates=frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 1)
+        self.assertEqual({d.recipient_group for d in await self.deliveries()}, {"4.2"})
+        self.assertEqual({c.group for c in await self.caches()}, {"4.2"})
+        sends_before_transition = self.send_message_mock.await_count
+
+        await self.set_authoritative_group(LIVE_SUBGROUP)
+        self.ensure_group_mock.return_value = GroupRefreshResult(
+            group=LIVE_SUBGROUP,
+            previous_group="4.2",
+        )
+        self.fetch_schedule_mock.return_value = ScheduleFetchResult(
+            ScheduleResponse.model_validate(live_subgroup_collection()),
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        self.assertEqual(await self.scheduler.discover_events(), 1)
+
+        group_change_messages = [
+            call
+            for call in self.send_message_mock.await_args_list
+            if "Ваша група змінилась" in call.args[1]
+        ]
+        self.assertEqual(len(group_change_messages), 1)
+        self.assertIn("4.2", group_change_messages[0].args[1])
+        self.assertIn(LIVE_SUBGROUP, group_change_messages[0].args[1])
+
+        deliveries = await self.deliveries()
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(deliveries[0].recipient_group, LIVE_SUBGROUP)
+        self.assertEqual(deliveries[0].event_id, str(LIVE_SUBGROUP_EVENT_ID))
+        self.assertEqual(deliveries[0].status, DeliveryStatus.PENDING.value)
+        self.assertEqual({c.group for c in await self.caches()}, {LIVE_SUBGROUP})
+
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 1)
+        self.assertEqual(self.send_message_mock.await_count, sends_before_transition + 2)
+        schedule_messages = [
+            call
+            for call in self.send_message_mock.await_args_list
+            if "ОПУБЛІКОВАНО ОНОВЛЕННЯ" in call.args[1]
+        ]
+        self.assertEqual(len(schedule_messages), 2)
+        self.assertIn(f"Група: **{LIVE_SUBGROUP}**", schedule_messages[-1].args[1])
+
+        self.ensure_group_mock.return_value = GroupRefreshResult(
+            group=LIVE_SUBGROUP,
+            previous_group=LIVE_SUBGROUP,
+        )
+        self.assertEqual(await self.scheduler.discover_events(), 0)
+        self.assertEqual(await self.scheduler.process_due_deliveries(), 0)
+        self.assertEqual(self.send_message_mock.await_count, sends_before_transition + 2)
 
     async def test_group_change_detected_via_database_stale_deliveries(self) -> None:
         await self.add_users((10, "3.2"))

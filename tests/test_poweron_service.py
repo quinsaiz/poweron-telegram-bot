@@ -11,10 +11,17 @@ from unittest.mock import patch
 import httpx
 from poweron_live_fixtures import (
     LIVE_DATE_GRAPH,
+    LIVE_EVENT_DATE,
     LIVE_EVENT_ID,
     LIVE_GROUP,
+    LIVE_SUBGROUP,
+    LIVE_SUBGROUP_DATE_GRAPH,
+    LIVE_SUBGROUP_EVENT_DATE,
+    LIVE_SUBGROUP_EVENT_ID,
     live_collection,
     live_half_hour_times,
+    live_subgroup_collection,
+    live_subgroup_times,
 )
 
 with patch.dict(
@@ -253,3 +260,82 @@ class FetchScheduleRequestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(event.id, LIVE_EVENT_ID)
         self.assertEqual(event.date_graph, LIVE_DATE_GRAPH)
         self.assertEqual(event.data_json[LIVE_GROUP]["times"], live_half_hour_times())
+
+
+class ExactGroupLookupTests(unittest.TestCase):
+    def live_event(self) -> service_module.ScheduleMember:
+        return service_module.ScheduleResponse.model_validate(live_collection()).events[0]
+
+    def live_subgroup_event(self) -> service_module.ScheduleMember:
+        return service_module.ScheduleResponse.model_validate(live_subgroup_collection()).events[0]
+
+    def test_live_subgroup_event_is_found_by_exact_key(self) -> None:
+        usable = service_module.PowerService.usable_event(
+            self.live_subgroup_event(),
+            {LIVE_SUBGROUP},
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        assert usable is not None
+        self.assertEqual(usable.event_id, str(LIVE_SUBGROUP_EVENT_ID))
+        self.assertEqual(usable.event_date, LIVE_SUBGROUP_EVENT_DATE)
+        self.assertEqual(usable.group_times, {LIVE_SUBGROUP: live_subgroup_times()})
+
+    def test_other_subgroup_is_never_used_for_the_requested_subgroup(self) -> None:
+        usable = service_module.PowerService.usable_event(
+            self.live_subgroup_event(),
+            {"4.2#Сх"},
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        self.assertIsNone(usable)
+
+    def test_main_group_does_not_match_subgroup_key(self) -> None:
+        usable = service_module.PowerService.usable_event(
+            self.live_subgroup_event(),
+            {"4.2"},
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        self.assertIsNone(usable)
+
+    def test_subgroup_does_not_match_legacy_main_group_key(self) -> None:
+        usable = service_module.PowerService.usable_event(
+            self.live_event(),
+            {f"{LIVE_GROUP}#Пд"},
+            frozenset((LIVE_EVENT_DATE,)),
+        )
+
+        self.assertIsNone(usable)
+
+    def test_legacy_main_group_continues_to_work(self) -> None:
+        usable = service_module.PowerService.usable_event(
+            self.live_event(),
+            {LIVE_GROUP},
+            frozenset((LIVE_EVENT_DATE,)),
+        )
+
+        assert usable is not None
+        self.assertEqual(usable.event_id, str(LIVE_EVENT_ID))
+        self.assertEqual(usable.event_date, LIVE_EVENT_DATE)
+        self.assertEqual(usable.group_times, {LIVE_GROUP: live_half_hour_times()})
+
+    def test_only_exact_key_is_selected_when_both_forms_are_present(self) -> None:
+        event = service_module.ScheduleMember(
+            id=LIVE_SUBGROUP_EVENT_ID,
+            dateGraph=LIVE_SUBGROUP_DATE_GRAPH,
+            dataJson={
+                "4.2": {"times": {"00:00": "0"}},
+                LIVE_SUBGROUP: {"times": live_subgroup_times()},
+            },
+        )
+
+        usable = service_module.PowerService.usable_event(
+            event,
+            {LIVE_SUBGROUP},
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        assert usable is not None
+        self.assertEqual(set(usable.group_times), {LIVE_SUBGROUP})
+        self.assertEqual(usable.group_times[LIVE_SUBGROUP], live_subgroup_times())

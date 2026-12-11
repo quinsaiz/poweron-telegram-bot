@@ -5,9 +5,15 @@ from poweron_live_fixtures import (
     LIVE_DATE_GRAPH,
     LIVE_EVENT_ID,
     LIVE_GROUP,
+    LIVE_SUBGROUP,
+    LIVE_SUBGROUP_DATE_GRAPH,
+    LIVE_SUBGROUP_EVENT_ID,
     live_collection,
     live_empty_collection,
     live_half_hour_times,
+    live_subgroup_building_groups,
+    live_subgroup_collection,
+    live_subgroup_times,
 )
 from pydantic import ValidationError
 from src.poweron.schemas import BuildingGroupsResponse, ScheduleResponse, parse_date_graph
@@ -19,6 +25,28 @@ class BuildingGroupsResponseTests(unittest.TestCase):
 
         self.assertEqual(response.normalized_groups(), ("2.2",))
         self.assertEqual(response.authoritative_group(), "2.2")
+
+    def test_live_subgroup_suffix_is_preserved(self) -> None:
+        response = BuildingGroupsResponse.model_validate(live_subgroup_building_groups())
+
+        self.assertEqual(response.normalized_groups(), (LIVE_SUBGROUP,))
+        self.assertEqual(response.authoritative_group(), LIVE_SUBGROUP)
+        self.assertEqual(LIVE_SUBGROUP, "4.2#Пд")
+
+    def test_main_group_and_subgroup_remain_distinct_and_ambiguous(self) -> None:
+        response = BuildingGroupsResponse.model_validate(
+            {"buildingGroups": [{"chergGpv": "4.2"}, {"chergGpv": "4.2#Пд"}]}
+        )
+
+        self.assertEqual(response.normalized_groups(), ("4.2", "4.2#Пд"))
+        self.assertIsNone(response.authoritative_group())
+
+    def test_subgroup_suffix_is_not_limited_to_one_value(self) -> None:
+        response = BuildingGroupsResponse.model_validate(
+            {"buildingGroups": [{"chergGpv": "4.2#Сх"}]}
+        )
+
+        self.assertEqual(response.authoritative_group(), "4.2#Сх")
 
     def test_whitespace_and_unknown_fields_are_accepted(self) -> None:
         response = BuildingGroupsResponse.model_validate(
@@ -71,7 +99,22 @@ class BuildingGroupsResponseTests(unittest.TestCase):
                 BuildingGroupsResponse.model_validate(payload)
 
     def test_invalid_group_grammar_is_rejected(self) -> None:
-        invalid_groups = ("2", "2.", ".2", "2.2.1", "2,2", "２.２", "-2.2", "a.b")
+        invalid_groups = (
+            "2",
+            "2.",
+            ".2",
+            "2.2.1",
+            "2,2",
+            "２.２",
+            "-2.2",
+            "a.b",
+            "4.2#",
+            "4.2##Пд",
+            "4.2#П д",
+            "4.2#Пд/1",
+            "4.2#Пд.1",
+            "#Пд",
+        )
         for group in invalid_groups:
             with self.subTest(group=group), self.assertRaises(ValidationError):
                 BuildingGroupsResponse.model_validate({"buildingGroups": [{"chergGpv": group}]})
@@ -80,6 +123,10 @@ class BuildingGroupsResponseTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             BuildingGroupsResponse.model_validate(
                 {"buildingGroups": [{"chergGpv": "1" * 31 + ".1"}]}
+            )
+        with self.assertRaises(ValidationError):
+            BuildingGroupsResponse.model_validate(
+                {"buildingGroups": [{"chergGpv": "4.2#" + "П" * 29}]}
             )
         with self.assertRaises(ValidationError):
             BuildingGroupsResponse.model_validate({"buildingGroups": [{"chergGpv": "2.2"}] * 101})
@@ -143,6 +190,17 @@ class ScheduleResponseTests(unittest.TestCase):
         self.assertEqual(event.id, LIVE_EVENT_ID)
         self.assertEqual(event.date_graph, LIVE_DATE_GRAPH)
         self.assertEqual(event.data_json[LIVE_GROUP]["times"], live_half_hour_times())
+
+    def test_live_subgroup_member_preserves_exact_identifier(self) -> None:
+        response = ScheduleResponse.model_validate(live_subgroup_collection())
+
+        self.assertEqual(len(response.events), 1)
+        event = response.events[0]
+        self.assertEqual(event.id, LIVE_SUBGROUP_EVENT_ID)
+        self.assertEqual(event.date_graph, LIVE_SUBGROUP_DATE_GRAPH)
+        self.assertIn(LIVE_SUBGROUP, event.data_json)
+        self.assertNotIn("4.2", event.data_json)
+        self.assertEqual(event.data_json[LIVE_SUBGROUP]["times"], live_subgroup_times())
 
 
 class DateGraphTests(unittest.TestCase):

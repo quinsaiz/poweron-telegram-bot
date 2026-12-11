@@ -373,6 +373,56 @@ class StandardAlembicTests(unittest.TestCase):
                 text("INSERT INTO poweron_source_state (id, city_id) VALUES (2, 21005)")
             )
 
+    def test_subgroup_identifier_round_trips_through_all_group_columns(self) -> None:
+        self.upgrade()
+        group = "4.2#Пд"
+        with self.engine.begin() as connection:
+            connection.execute(
+                text(
+                    'INSERT INTO poweron_source_state (id, city_id, "group") '
+                    "VALUES (1, 21005, :group)"
+                ),
+                {"group": group},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO schedule_cache "
+                    '(date_graph, "group", times_json, updated_at) '
+                    "VALUES ('2026-12-11', :group, '{}', '2026-12-11 00:00:00')"
+                ),
+                {"group": group},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO processed_schedule_events (event_id, date_graph, created_at) "
+                    "VALUES ('68', '2026-12-11T00:00:00Z', '2026-12-11 00:00:00')"
+                )
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO notification_deliveries "
+                    "(event_id, chat_id, recipient_group, event_date, message, status, "
+                    "attempt_count, created_at, updated_at) "
+                    "VALUES ('68', 10, :group, '2026-12-11', 'message', 'pending', 0, "
+                    "'2026-12-11 00:00:00', '2026-12-11 00:00:00')"
+                ),
+                {"group": group},
+            )
+
+        with self.engine.connect() as connection:
+            self.assertEqual(
+                connection.scalar(text('SELECT "group" FROM poweron_source_state WHERE id = 1')),
+                group,
+            )
+            self.assertEqual(
+                connection.scalar(text('SELECT "group" FROM schedule_cache')),
+                group,
+            )
+            self.assertEqual(
+                connection.scalar(text("SELECT recipient_group FROM notification_deliveries")),
+                group,
+            )
+
     def test_outbox_constraints_foreign_key_and_due_index(self) -> None:
         self.upgrade()
 

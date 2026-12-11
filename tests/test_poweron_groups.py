@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import httpx
+from poweron_live_fixtures import (
+    LIVE_SUBGROUP,
+    live_subgroup_building_groups,
+)
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 if TYPE_CHECKING:
@@ -110,12 +114,87 @@ class GroupResolverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[0].url.params["cityId"], "21005")
         self.assertEqual(self.requests[0].headers["X-debug-key"], "MjEwMDU=")
 
-    async def test_fresh_success_is_reused_for_one_hour(self) -> None:
+    async def test_live_subgroup_is_persisted_exactly(self) -> None:
+        self.payload = live_subgroup_building_groups()
+        resolver = self.resolver()
+
+        result = await resolver.ensure_group()
+        assert result is not None
+        self.assertEqual(result.group, LIVE_SUBGROUP)
+        self.assertFalse(result.group_changed)
+        self.assertEqual((await self.state()).group, LIVE_SUBGROUP)
+        self.assertEqual(LIVE_SUBGROUP, "4.2#Пд")
+
+    async def test_refresh_detects_main_to_subgroup_change_without_losing_suffix(self) -> None:
+        self.payload = {"buildingGroups": [{"chergGpv": "4.2"}]}
+        resolver = self.resolver()
+        first = await resolver.ensure_group()
+        assert first is not None
+        self.assertEqual(first.group, "4.2")
+
+        self.now += timedelta(hours=1)
+        self.payload = live_subgroup_building_groups()
+        result = await resolver.ensure_group()
+
+        assert result is not None
+        self.assertEqual(result.group, LIVE_SUBGROUP)
+        self.assertEqual(result.previous_group, "4.2")
+        self.assertTrue(result.group_changed)
+        self.assertEqual((await self.state()).group, LIVE_SUBGROUP)
+        self.assertEqual(resolver.consume_group_change(), ("4.2", LIVE_SUBGROUP))
+        self.assertIsNone(resolver.consume_group_change())
+
+    async def test_main_group_and_subgroup_response_is_ambiguous(self) -> None:
+        await self.seed(
+            group="3.3",
+            attempt=self.now - timedelta(hours=2),
+            success=self.now - timedelta(hours=2),
+        )
+        self.payload = {"buildingGroups": [{"chergGpv": "4.2"}, {"chergGpv": LIVE_SUBGROUP}]}
+        resolver = self.resolver()
+
+        result = await resolver.ensure_group()
+
+        assert result is not None
+        self.assertEqual(result.group, "3.3")
+        self.assertFalse(result.group_changed)
+        self.assertEqual((await self.state()).group, "3.3")
+
+    async def test_ambiguous_subgroups_without_previous_group_are_unavailable(self) -> None:
+        self.payload = {
+            "buildingGroups": [
+                {"chergGpv": LIVE_SUBGROUP},
+                {"chergGpv": "4.2#Сх"},
+            ]
+        }
+
+        result = await self.resolver().ensure_group()
+
+        self.assertIsNone(result)
+        state = await self.state()
+        self.assertIsNone(state.group)
+        self.assertIsNotNone(state.last_refresh_attempt_at)
+
+    async def test_missing_source_state_is_bootstrapped_on_first_refresh(self) -> None:
+        async with self.session() as session:
+            self.assertIsNone(await session.get(PowerOnSourceState, 1))
+
+        self.payload = live_subgroup_building_groups()
+        result = await self.resolver().ensure_group()
+
+        assert result is not None
+        self.assertEqual(result.group, LIVE_SUBGROUP)
+        state = await self.state()
+        self.assertEqual(state.city_id, 21005)
+        self.assertEqual(state.group, LIVE_SUBGROUP)
+        self.assertEqual(PowerOnSourceState.__tablename__, "poweron_source_state")
+
+    async def test_fresh_success_is_reused_for_five_minutes(self) -> None:
         resolver = self.resolver()
         res1 = await resolver.ensure_group()
         assert res1 is not None
         self.assertEqual(res1.group, "2.2")
-        self.now += timedelta(minutes=59, seconds=59)
+        self.now += timedelta(minutes=4, seconds=59)
 
         res2 = await resolver.ensure_group()
         assert res2 is not None

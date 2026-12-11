@@ -20,7 +20,10 @@ DATE_GRAPH_PATTERN = re.compile(
     r"T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
     r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
-GROUP_PATTERN = re.compile(r"[0-9]+\.[0-9]+")
+# poweron identifies a group as a dotted numeric base with an optional
+# authoritative subgroup suffix, for example "4.2" or "4.2#Пд". The suffix is
+# part of the identity and must never be stripped or merged with its base group.
+GROUP_PATTERN = re.compile(r"[0-9]+\.[0-9]+(?:#[0-9A-Za-zА-Яа-яЁёІіЇїЄєҐґ]+)?")
 
 
 def parse_date_graph(value: str | None) -> datetime | None:
@@ -44,7 +47,9 @@ class BuildingGroup(BaseModel):
     def normalize_group(cls, value: str) -> str:
         normalized = value.strip()
         if GROUP_PATTERN.fullmatch(normalized) is None:
-            raise ValueError("group must use ASCII dotted numeric syntax")
+            raise ValueError(
+                "group must use ASCII dotted numeric syntax with an optional #subgroup suffix"
+            )
         return normalized
 
 

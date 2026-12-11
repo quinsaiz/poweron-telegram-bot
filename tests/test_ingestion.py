@@ -13,6 +13,14 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from poweron_live_fixtures import (
+    LIVE_SUBGROUP,
+    LIVE_SUBGROUP_DATE_GRAPH,
+    LIVE_SUBGROUP_EVENT_DATE,
+    LIVE_SUBGROUP_EVENT_ID,
+    live_subgroup_collection,
+    live_subgroup_times,
+)
 from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -254,6 +262,64 @@ class ScheduleIngestionTests(unittest.IsolatedAsyncioTestCase):
                 select(ScheduleCache).order_by(ScheduleCache.date_graph, ScheduleCache.group)
             )
             return list(result.scalars().all())
+
+    async def test_live_subgroup_event_updates_exact_cache_and_delivery_group(self) -> None:
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        await self.set_authority(LIVE_SUBGROUP)
+        self.ensure_group_mock.return_value = GroupRefreshResult(
+            group=LIVE_SUBGROUP,
+            previous_group=LIVE_SUBGROUP,
+        )
+        schedule = ScheduleResponse.model_validate(live_subgroup_collection())
+        self.fetch_schedule_mock.return_value = ScheduleFetchResult(
+            schedule,
+            frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        resolution = await ingestion.resolve_for_user(
+            chat_id=10,
+            date=datetime(2026, 12, 11, 9, 0, tzinfo=UTC),
+        )
+
+        self.assertTrue(resolution.ok)
+        self.assertEqual(resolution.source, ScheduleSource.FRESH_CACHE)
+        self.assertEqual(resolution.group, LIVE_SUBGROUP)
+        self.assertIn(f"Група: **{LIVE_SUBGROUP}**", resolution.text)
+        self.assertEqual(
+            [event.event_id for event in await self.events()],
+            [str(LIVE_SUBGROUP_EVENT_ID)],
+        )
+        deliveries = await self.deliveries()
+        self.assertEqual([delivery.recipient_group for delivery in deliveries], [LIVE_SUBGROUP])
+        self.assertIn(f"Група: **{LIVE_SUBGROUP}**", deliveries[0].message)
+        caches = await self.caches()
+        self.assertEqual([cache.group for cache in caches], [LIVE_SUBGROUP])
+        self.assertEqual(json.loads(caches[0].times_json), live_subgroup_times())
+
+    async def test_event_with_another_subgroup_is_not_used(self) -> None:
+        ingestion = self.make_ingestion()
+        await self.add_users(10)
+        await self.set_authority(LIVE_SUBGROUP)
+        self.ensure_group_mock.return_value = GroupRefreshResult(
+            group=LIVE_SUBGROUP,
+            previous_group=LIVE_SUBGROUP,
+        )
+        fetch = self.response(
+            self.event(
+                LIVE_SUBGROUP_EVENT_ID,
+                {"4.2#Сх": live_subgroup_times()},
+                date_graph=LIVE_SUBGROUP_DATE_GRAPH,
+            ),
+            dates=frozenset((LIVE_SUBGROUP_EVENT_DATE,)),
+        )
+
+        result = await ingestion.ingest(fetch, group=LIVE_SUBGROUP, city_id=21005)
+
+        self.assertEqual(result.status, IngestionStatus.UNCHANGED)
+        self.assertEqual(await self.events(), [])
+        self.assertEqual(await self.deliveries(), [])
+        self.assertEqual(await self.caches(), [])
 
     async def test_handler_new_event_registers_event_and_deliveries(self) -> None:
         ingestion = self.make_ingestion()
