@@ -5,10 +5,11 @@ import sys
 def setup_logger(name: str, level: str = "INFO") -> logging.Logger:
     logger = logging.getLogger(name)
 
-    if not logger.handlers:
-        numeric_level = getattr(logging, level.upper(), logging.INFO)
-        logger.setLevel(numeric_level)
+    numeric_level = getattr(logging, level.upper(), logging.INFO)
+    logger.setLevel(numeric_level)
+    logger.propagate = False
 
+    if not logger.handlers:
         handler = logging.StreamHandler(sys.stdout)
         handler.setLevel(numeric_level)
 
